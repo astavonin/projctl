@@ -1,6 +1,7 @@
 """Shared pytest fixtures for projctl tests."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -400,3 +401,16 @@ def make_mr_config():
         return mock
 
     return _factory
+
+
+_DUPLICATE_CORPUS = Path(__file__).parent / "fixtures" / "docs_search_corpus_duplicates"
+
+
+@pytest.fixture
+def duplicate_corpus_caller(tmp_path: Path) -> Path:
+    """Copy the duplicate-search fixture, wire its related project, return the caller root."""
+    corpus = tmp_path / "corpus"
+    shutil.copytree(_DUPLICATE_CORPUS, corpus)
+    # Written at run time: `projctl.yaml` is gitignored, so it cannot ship in the fixture.
+    (corpus / "caller" / "projctl.yaml").write_text("search:\n  related:\n    - ../related\n")
+    return corpus / "caller"

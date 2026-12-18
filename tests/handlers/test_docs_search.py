@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -265,7 +267,7 @@ class TestSplitSections:
     def test_preamble_yields_one_unit_with_empty_heading_chain(self) -> None:
         text = "Some preamble text.\n\n# Title\nbody\n"
         sections, _open = _split_sections(text)
-        assert sections[0] == ([], "Some preamble text.")
+        assert sections[0] == ([], "Some preamble text.", False)
         assert sections[1][0] == ["Title"]
 
     def test_empty_preamble_yields_no_preamble_unit(self) -> None:
@@ -278,7 +280,7 @@ class TestSplitSections:
         text = "Just some prose.\nMore prose.\n"
         sections, _open = _split_sections(text)
         assert len(sections) == 1
-        assert sections[0] == ([], "Just some prose.\nMore prose.")
+        assert sections[0] == ([], "Just some prose.\nMore prose.", False)
 
     def test_heading_like_line_inside_fenced_block_is_body_text(self) -> None:
         text = "# Real Heading\n```\n# not a heading\n```\nmore body\n"
@@ -293,23 +295,23 @@ class TestSplitSections:
     def test_heading_at_end_of_file_with_no_body_still_yields_a_unit(self) -> None:
         text = "# A\nbody a\n## B\n"
         sections, _open = _split_sections(text)
-        assert sections[-1] == (["A", "B"], "")
+        assert sections[-1] == (["A", "B"], "", True)
 
     def test_a_fence_closes_only_on_its_own_marker_character(self) -> None:
         text = "# A\n```\ncode\n~~~\nstill code\n```\n## B\nbody b\n"
         sections, fence_left_open = _split_sections(text)
-        assert [chain for chain, _body in sections] == [["A"], ["A", "B"]]
+        assert [chain for chain, _body, _top in sections] == [["A"], ["A", "B"]]
         assert fence_left_open is False
 
     def test_a_closing_marker_shorter_than_its_opener_does_not_close_the_fence(self) -> None:
         text = "# A\n````\ncode\n```\nstill code\n````\n## B\nbody b\n"
         sections, _open = _split_sections(text)
-        assert [chain for chain, _body in sections] == [["A"], ["A", "B"]]
+        assert [chain for chain, _body, _top in sections] == [["A"], ["A", "B"]]
 
     def test_an_unclosed_fence_is_reported_so_the_absorbed_headings_are_visible(self) -> None:
         text = "# A\n```\ncode\n## B\nbody b\n"
         sections, fence_left_open = _split_sections(text)
-        assert [chain for chain, _body in sections] == [["A"]]
+        assert [chain for chain, _body, _top in sections] == [["A"]]
         assert fence_left_open is True
 
     def test_a_marker_carrying_an_info_string_does_not_close_a_fence(self) -> None:
@@ -317,19 +319,19 @@ class TestSplitSections:
         # code-block content and render it into provenance.
         text = "# A\n```\nexample:\n```js\n## Injected\n"
         sections, fence_left_open = _split_sections(text)
-        assert [chain for chain, _body in sections] == [["A"]]
+        assert [chain for chain, _body, _top in sections] == [["A"]]
         assert fence_left_open is True
 
     def test_a_fence_indented_four_spaces_is_an_indented_code_block_not_a_fence(self) -> None:
         text = "# A\n    ```\nbody a\n## B\nbody b\n"
         sections, fence_left_open = _split_sections(text)
-        assert [chain for chain, _body in sections] == [["A"], ["A", "B"]]
+        assert [chain for chain, _body, _top in sections] == [["A"], ["A", "B"]]
         assert fence_left_open is False
 
     def test_a_fence_indented_three_spaces_still_opens(self) -> None:
         text = "# A\n   ```\n## Not a heading\n   ```\n## B\nbody b\n"
         sections, fence_left_open = _split_sections(text)
-        assert [chain for chain, _body in sections] == [["A"], ["A", "B"]]
+        assert [chain for chain, _body, _top in sections] == [["A"], ["A", "B"]]
         assert fence_left_open is False
 
 
@@ -1309,8 +1311,8 @@ _CONTRACTED_DIGEST_STRUCTURE = [
     "## Roadmap",
     "## Prior decisions",
     "---",
-    "### Matched units",
     "### Resolved corpus",
+    "### Duplicates removed",
     "### Query token document frequency",
 ]
 
@@ -1622,7 +1624,10 @@ class TestDocsSearchHandlerIntegration:
             tmp_path / "planning" / "epic" / "milestone-01-x" / "issues" / "007-s" / "design.md",
             body,
         )
-        _write(tmp_path / "planning" / "goal" / "issue-slug" / "design.md", body)
+        _write(
+            tmp_path / "planning" / "goal" / "issue-slug" / "design.md",
+            body.replace("relocation", "relocation variant"),
+        )
 
         digest = DocsSearchHandler(repo_root=tmp_path).search("sysroot", related=False)
         capsys.readouterr()
@@ -1841,7 +1846,7 @@ class TestDocsSearchHandlerIntegration:
 
         assert digest.matched_unit_total == RANKED_CANDIDATE_CAP + 50
         assert len(digest.ranked_hits) == digest.matched_unit_total
-        assert f"- {digest.matched_unit_total} unit(s) matched" in out
+        assert f"{len(digest.ranked_hits)} of {digest.matched_unit_total} shown" in out
         # No budget-dropped, roadmap-dropped, or cap-omitted block survives
         # past the bound (§6) — the footer carries exactly the documented
         # headings, whatever the matched-unit count.
@@ -2396,6 +2401,8 @@ class TestRenderTable:
             resolved_projects=[],
             skips=[],
             zero_related=False,
+            limit=None,
+            removed=docs_search.RemovalCounts(),
         )
         lines = digest.render_markdown().splitlines()
         header_index = lines.index("| score | tier | repo | path | heading |")
@@ -2422,6 +2429,8 @@ def test_a_multi_line_skip_reason_renders_as_one_footer_list_item() -> None:
         resolved_projects=[],
         skips=[docs_search.Skip(locator="related", reason="config fault: line one\nline two")],
         zero_related=False,
+        limit=None,
+        removed=docs_search.RemovalCounts(),
     )
     footer = digest.render_markdown().split("### Skipped\n\n", 1)[1]
     assert footer.splitlines()[:1] == ["- related: config fault: line one line two"]
@@ -2483,13 +2492,21 @@ class _CorpusInvariants:
         _digest, out = self._run(capsys)
         assert str(self._root()) not in out
 
-    def test_the_footers_matched_unit_total_equals_the_emitted_row_count(
+    def test_the_shown_line_totals_an_uncapped_run_and_counts_the_printed_rows(
         self, capsys: pytest.CaptureFixture
     ) -> None:
         digest, out = self._run(capsys)
-        assert digest.matched_unit_total == len(digest.ranked_hits)
-        assert f"- {digest.matched_unit_total} unit(s) matched" in out
-        assert _count_table_rows(out) == digest.matched_unit_total
+        uncapped_total = digest.matched_unit_total
+        assert f"{_count_table_rows(out)} of {uncapped_total} shown" in out
+        assert _count_table_rows(out) == len(digest.ranked_hits) == uncapped_total
+
+        capped = DocsSearchHandler(repo_root=self._root()).search(
+            "observed failure ledger", related=False, limit=3
+        )
+        capped_out = capsys.readouterr().out
+        assert capped.matched_unit_total == uncapped_total
+        assert f"{_count_table_rows(capped_out)} of {uncapped_total} shown" in capped_out
+        assert _count_table_rows(capped_out) == min(3, uncapped_total)
 
     def test_stdout_carries_exactly_the_two_documented_headings(
         self, capsys: pytest.CaptureFixture
@@ -2578,6 +2595,7 @@ class TestCorpusScaleBound:
         # count actually printed, not the data model a truncated render
         # loop would leave untouched.
         assert _count_table_rows(out) == _SCALE_CORPUS_UNITS
+        assert f"{_SCALE_CORPUS_UNITS} of {_SCALE_CORPUS_UNITS} shown" in out
 
         scores = [sh.base_score for sh in digest.ranked_hits]
         assert scores == sorted(scores, reverse=True)
@@ -2585,3 +2603,557 @@ class TestCorpusScaleBound:
         # nothing is ever decayed — head and tail alike render their own
         # undecayed score.
         assert all(sh.score == sh.base_score for sh in digest.ranked_hits)
+
+    def test_a_capped_run_prints_the_first_rows_of_the_uncapped_order_and_counts_every_unit(
+        self, capsys: pytest.CaptureFixture
+    ) -> None:
+        handler = DocsSearchHandler(repo_root=_SCALE_CORPUS)
+        handler.search("scaleboundprobe", related=False)
+        uncapped_rows = _row_cells(capsys.readouterr().out)
+
+        digest = handler.search("scaleboundprobe", related=False, limit=40)
+        out = capsys.readouterr().out
+
+        assert _count_table_rows(out) == 40
+        assert f"40 of {_SCALE_CORPUS_UNITS} shown" in out
+        assert digest.matched_unit_total == _SCALE_CORPUS_UNITS
+        assert _row_cells(out) == uncapped_rows[:40]
+
+
+# Duplicate removal, the cap and the total — unit level
+
+
+def _dup_hit(
+    path: str,
+    body: str,
+    chain: list[str],
+    *,
+    repo: str = "r",
+    root: str = "/p",
+    kind: str = "untyped",
+    fields: dict[str, str] | None = None,
+) -> Hit:
+    return _hit(
+        f"{root}/{path}",
+        body,
+        heading_path=chain,
+        kind=kind,
+        fields=fields,
+        repo=repo,
+        project_root=Path(root),
+    )
+
+
+def _paths(hits: list[Hit]) -> list[str]:
+    return [hit.path.relative_to(hit.project_root).as_posix() for hit in hits]
+
+
+class TestIdenticalStep:
+    def test_the_member_with_fewest_path_components_and_first_repo_path_keeps_the_row(
+        self,
+    ) -> None:
+        hits = [
+            _dup_hit("a/b/c/d.md", "same words", ["T"]),
+            _dup_hit("x/y.md", "same words", ["T"]),
+            _dup_hit("m/n.md", "same words", ["T"]),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert _paths(kept) == ["m/n.md"]
+        assert removed == docs_search.RemovalCounts(identical=2, revisions=0)
+
+    def test_two_sibling_documents_with_one_chain_and_a_two_word_body_leave_one_row(self) -> None:
+        hits = [
+            _dup_hit("b/review.md", "two words", ["Review"]),
+            _dup_hit("a/review.md", "two words", ["Review"]),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert _paths(kept) == ["a/review.md"]
+        assert removed == docs_search.RemovalCounts(identical=1, revisions=0)
+
+    def test_the_same_chain_and_body_in_another_project_shares_one_row(self) -> None:
+        hits = [
+            _dup_hit("deep/er/x.md", "same", ["T"], repo="one", root="/one"),
+            _dup_hit("x.md", "same", ["T"], repo="two", root="/two"),
+        ]
+
+        kept, _removed = docs_search.remove_duplicates(hits)
+
+        assert [hit.repo for hit in kept] == ["two"]
+
+    def test_a_section_with_an_empty_chain_takes_part_in_the_identical_step(self) -> None:
+        hits = [_dup_hit("a/n.md", "same", []), _dup_hit("b/m.md", "same", [])]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert len(kept) == 1
+        assert removed.identical == 1
+
+    def test_a_failure_kind_member_keeps_the_row_over_a_shallower_non_failure_copy(self) -> None:
+        hits = [
+            _dup_hit("a-bundle.md", "same body", ["Ledger"]),
+            _dup_hit(
+                "deep/er/observed-failures.md",
+                "same body",
+                ["Ledger"],
+                kind="failure",
+                fields={"Status": "open"},
+            ),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert [hit.kind for hit in kept] == ["failure"]
+        assert removed == docs_search.RemovalCounts(identical=1, revisions=0)
+
+
+class TestRevisionStep:
+    CHAIN = ["T", "S"]
+
+    def test_a_same_named_file_below_the_live_document_loses_each_section_no_counterpart_holds(
+        self,
+    ) -> None:
+        hits = [
+            _dup_hit("d/design.md", "b1", self.CHAIN),
+            _dup_hit("d/design.md", "b2", self.CHAIN),
+            _dup_hit("d/x/design.md", "b2", self.CHAIN),
+            _dup_hit("d/x/design.md", "stale one", self.CHAIN),
+            _dup_hit("d/x/y/design.md", "b1", self.CHAIN),
+            _dup_hit("d/x/y/design.md", "stale two", self.CHAIN),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert [(h.path.relative_to(h.project_root).as_posix(), h.body) for h in kept] == [
+            ("d/design.md", "b1"),
+            ("d/design.md", "b2"),
+        ]
+        assert removed == docs_search.RemovalCounts(identical=2, revisions=2)
+
+    def test_an_unrelated_nested_document_loses_the_sections_whose_chain_the_upper_one_holds(
+        self,
+    ) -> None:
+        hits = [
+            _dup_hit("d/notes.md", "upper", ["Notes", "A"]),
+            _dup_hit("d/sub/notes.md", "unrelated", ["Notes", "A"]),
+            _dup_hit("d/sub/notes.md", "own section", ["Notes", "B"]),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert [h.body for h in kept] == ["upper", "own section"]
+        assert removed.revisions == 1
+
+    def test_a_copy_beside_the_document_it_copies_keeps_its_rows(self) -> None:
+        hits = [
+            _dup_hit("d/a/design.md", "first", self.CHAIN),
+            _dup_hit("d/b/design.md", "second", self.CHAIN),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert len(kept) == 2
+        assert removed == docs_search.RemovalCounts()
+
+    def test_a_same_named_file_in_another_project_keeps_its_rows(self) -> None:
+        hits = [
+            _dup_hit("d/design.md", "live", self.CHAIN),
+            _dup_hit("d/sub/design.md", "other project", self.CHAIN, repo="q", root="/q"),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert len(kept) == 2
+        assert removed.revisions == 0
+
+    def test_a_same_named_file_under_another_heading_chain_keeps_its_rows(self) -> None:
+        hits = [
+            _dup_hit("d/design.md", "live", self.CHAIN),
+            _dup_hit("d/sub/design.md", "other chain", ["T", "Other"]),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert len(kept) == 2
+        assert removed.revisions == 0
+
+    def test_a_section_with_an_empty_chain_survives(self) -> None:
+        hits = [_dup_hit("d/n.md", "x", []), _dup_hit("d/s/n.md", "y", [])]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert len(kept) == 2
+        assert removed == docs_search.RemovalCounts()
+
+    def test_copies_of_a_removed_counterpart_still_leave_and_name_its_keeper(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        hits = [
+            _dup_hit("a/b/design.md", "live", self.CHAIN),
+            _dup_hit("design-copy.md", "live", self.CHAIN),
+            _dup_hit("a/b/c/design.md", "old", self.CHAIN),
+        ]
+
+        with caplog.at_level("DEBUG", logger="projctl.handlers.docs_search"):
+            kept, removed = docs_search.remove_duplicates(hits)
+
+        assert _paths(kept) == ["design-copy.md"]
+        assert removed == docs_search.RemovalCounts(identical=1, revisions=1)
+        stale_line = next(ln for ln in caplog.text.splitlines() if "stale revision" in ln)
+        assert "kept=r/design-copy.md" in stale_line
+
+    def test_a_group_made_only_of_stale_revisions_leaves_no_row(self) -> None:
+        hits = [
+            _dup_hit("a/design.md", "live", self.CHAIN),
+            _dup_hit("a/b/design.md", "old", self.CHAIN),
+            _dup_hit("a/c/design.md", "old", self.CHAIN),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert _paths(kept) == ["a/design.md"]
+        assert removed == docs_search.RemovalCounts(identical=0, revisions=2)
+
+    def test_the_shallowest_removal_leaves_a_group_at_its_shallowest_remaining_member(
+        self,
+    ) -> None:
+        hits = [
+            _dup_hit("a/design.md", "live", self.CHAIN),
+            _dup_hit("a/b/design.md", "shared", self.CHAIN),
+            _dup_hit("z/y/x/design.md", "shared", self.CHAIN),
+        ]
+
+        kept, removed = docs_search.remove_duplicates(hits)
+
+        assert _paths(kept) == ["a/design.md", "z/y/x/design.md"]
+        assert removed == docs_search.RemovalCounts(identical=0, revisions=1)
+
+
+class TestHeadingCell:
+    def test_a_chain_opening_below_level_one_is_not_flagged_as_opening_at_level_one(self) -> None:
+        sections, _open = _split_sections("## A\nx\n### B\ny\n")
+
+        assert [opens for _chain, _body, opens in sections] == [False, False]
+
+    def test_a_file_opening_at_level_two_renders_its_whole_chain_in_the_heading_cell(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        _write(tmp_path / "planning" / "n.md", "## A\nx\n### B\nlevelprobe\n")
+
+        DocsSearchHandler(repo_root=tmp_path).search("levelprobe")
+
+        assert [cells[4] for cells in _row_cells(capsys.readouterr().out)] == ["A › B"]
+
+    @pytest.mark.parametrize(
+        ("chain", "level_one", "expected"),
+        [
+            (["H1", "H2", "H3"], True, "H2 › H3"),
+            (["H1"], True, "H1"),
+            (["H2", "H3"], False, "H2 › H3"),
+        ],
+    )
+    def test_the_level_one_title_is_omitted_only_when_deeper_headings_follow(
+        self, chain: list[str], level_one: bool, expected: str
+    ) -> None:
+        hit = replace(_hit("a.md", "b", heading_path=chain), opens_at_level_one=level_one)
+
+        cells = _split_table_row(_render_table_row(ScoredHit(hit=hit, score=1.0, base_score=1.0)))
+
+        assert cells[4] == expected
+
+
+class TestCapAndTotal:
+    @staticmethod
+    def _ranked(count: int) -> list[ScoredHit]:
+        return [
+            ScoredHit(hit=_hit(f"{i}.md", "b"), score=float(count - i), base_score=float(count - i))
+            for i in range(count)
+        ]
+
+    @pytest.mark.parametrize(("limit", "rows"), [(2, 2), (None, 5), (9, 5)])
+    def test_the_rows_are_the_first_limit_while_the_total_counts_every_ranked_section(
+        self, limit: int | None, rows: int
+    ) -> None:
+        digest = _assemble_digest(
+            roadmap_entries=[],
+            ranked_hits=self._ranked(5),
+            doc_frequency={},
+            resolved_projects=[],
+            skips=[],
+            zero_related=False,
+            limit=limit,
+            removed=docs_search.RemovalCounts(),
+        )
+
+        assert len(digest.ranked_hits) == rows
+        assert digest.matched_unit_total == 5
+        assert f"{rows} of 5 shown" in digest.render_markdown()
+
+    def test_a_limit_below_one_raises_before_any_corpus_is_resolved(self, tmp_path: Path) -> None:
+        with patch.object(docs_search, "CorpusResolver") as resolver_cls:
+            with pytest.raises(ValueError, match="--limit"):
+                DocsSearchHandler(repo_root=tmp_path).search("q", limit=0)
+        resolver_cls.assert_not_called()
+
+    def test_two_pinned_sections_under_a_limit_of_one_print_one_pinned_row(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        for name in ("a", "b"):
+            _write(
+                tmp_path / "planning" / name / "observed-failures.md",
+                f"## 2026-01-01 {name} sysroot\n**Status:** open\nsysroot {name}\n",
+            )
+        _write(tmp_path / "planning" / "c" / "notes.md", "sysroot sysroot sysroot elsewhere\n")
+
+        digest = DocsSearchHandler(repo_root=tmp_path).search("sysroot", limit=1)
+        out = capsys.readouterr().out
+
+        assert len(digest.ranked_hits) == 1
+        assert digest.ranked_hits[0].hit.kind == "failure"
+        assert digest.matched_unit_total == 3
+        assert "1 of 3 shown" in out
+
+
+# Duplicate removal over the committed fixture — integration
+
+_DUPLICATE_QUERY = "widgetprobe"
+_LIVE_RECORD_DIR = "planning/goal/milestone-01/issues/001-widget"
+# Planted: the review-repo and snapshot title sections are identical copies;
+# snapshot's record and the reviews/00 review are stale revisions.
+_PLANTED_IDENTICAL = 2
+_PLANTED_REVISIONS = 2
+_FIXTURE_MATCHED_SECTIONS = 8
+
+
+def _row_cells(out: str) -> list[list[str]]:
+    lines = out.splitlines()
+    start = lines.index("|" + "|".join(["---"] * len(_TABLE_COLUMNS)) + "|") + 1
+    rows = []
+    for line in lines[start:]:
+        if line == "":
+            break
+        rows.append(_split_table_row(line))
+    return rows
+
+
+def _search_fixture(
+    caller: Path, capsys: pytest.CaptureFixture, **kwargs
+) -> tuple[DocsDigest, str]:
+    digest = DocsSearchHandler(repo_root=caller).search(_DUPLICATE_QUERY, related=True, **kwargs)
+    return digest, capsys.readouterr().out
+
+
+@pytest.mark.integration
+class TestDuplicateRemovalOverFixture:
+    def test_a_frozen_open_copy_of_a_failure_record_leaves_no_row_and_never_pins(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        caller = duplicate_corpus_caller
+
+        digest, out = _search_fixture(caller, capsys)
+
+        paths = [sh.hit.path.as_posix() for sh in digest.ranked_hits]
+        assert not [p for p in paths if "/snapshot/" in p], f"frozen copy ranked: {paths}"
+        record = [sh for sh in digest.ranked_hits if sh.hit.kind == "failure" and sh.hit.fields]
+        assert [sh.hit.fields["Status"] for sh in record] == ["covered"]
+        assert record[0].hit.path == caller / _LIVE_RECORD_DIR / "observed-failures.md"
+        assert "| failure | caller |" in out
+        assert f"{_LIVE_RECORD_DIR}/snapshot" not in out
+
+    def test_a_capped_run_also_leaves_the_frozen_copy_out_and_keeps_the_live_record(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        digest, out = _search_fixture(
+            duplicate_corpus_caller, capsys, limit=_FIXTURE_MATCHED_SECTIONS
+        )
+
+        assert "/snapshot/" not in out
+        assert digest.matched_unit_total == _FIXTURE_MATCHED_SECTIONS
+        assert "| failure | caller |" in out
+
+    def test_an_uncapped_run_holds_no_repeated_chain_and_body_and_no_stale_revision(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        digest, out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        identities = [(tuple(sh.hit.heading_path), sh.hit.body) for sh in digest.ranked_hits]
+        assert len(identities) == len(set(identities))
+        assert "reviews/00" not in out
+        assert "review-repo" not in out
+
+    def test_both_sibling_review_files_reach_the_table(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        _digest, out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        assert "issues/002-gadget/code-review.md" in out
+        assert "issues/003-gizmo/code-review.md" in out
+
+    def test_a_same_named_file_in_the_related_project_keeps_its_row(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        digest, _out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        related = [sh.hit for sh in digest.ranked_hits if sh.hit.repo == "related"]
+        assert sorted(hit.path.name for hit in related) == ["design.md", "notes.md"]
+
+    def test_a_capped_run_prints_n_of_m_above_the_header_with_m_from_the_uncapped_run(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        uncapped, _ = _search_fixture(duplicate_corpus_caller, capsys)
+
+        capped, out = _search_fixture(duplicate_corpus_caller, capsys, limit=3)
+
+        lines = out.splitlines()
+        shown = lines.index(f"3 of {len(uncapped.ranked_hits)} shown")
+        assert shown < lines.index("| score | tier | repo | path | heading |")
+        assert len(_row_cells(out)) == 3
+        assert capped.matched_unit_total == len(uncapped.ranked_hits)
+
+    def test_a_capped_run_prints_the_first_rows_of_the_uncapped_order(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        _, uncapped_out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        _, capped_out = _search_fixture(duplicate_corpus_caller, capsys, limit=4)
+
+        assert _row_cells(capped_out) == _row_cells(uncapped_out)[:4]
+
+    def test_a_query_no_section_matches_renders_zero_of_zero_with_the_header_alone(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        DocsSearchHandler(repo_root=duplicate_corpus_caller).search("nomatchtokenxyz", related=True)
+        lines = capsys.readouterr().out.splitlines()
+
+        header = lines.index("| score | tier | repo | path | heading |")
+        assert "0 of 0 shown" in lines
+        assert lines[header + 1] == "|---|---|---|---|---|"
+        assert lines[header + 2] == ""
+
+    def test_the_digest_reads_in_the_documented_order_without_a_matched_units_heading(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        _digest, out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        assert _structural_lines(out) == _CONTRACTED_DIGEST_STRUCTURE
+        assert "Matched units" not in out
+        order = ["## Roadmap", "## Prior decisions", "of 8 shown", "| score |", "\n---\n"]
+        positions = [out.index(marker) for marker in order]
+        assert positions == sorted(positions)
+
+    def test_the_footer_counts_equal_the_planted_identical_sections_and_revisions(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        digest, out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        assert digest.removed == docs_search.RemovalCounts(
+            identical=_PLANTED_IDENTICAL, revisions=_PLANTED_REVISIONS
+        )
+        assert f"- {_PLANTED_IDENTICAL} identical section(s)" in out
+        assert f"- {_PLANTED_REVISIONS} stale revision(s)" in out
+
+    def test_the_footers_document_frequencies_count_the_kept_sections(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        digest, out = _search_fixture(duplicate_corpus_caller, capsys)
+
+        assert digest.doc_frequency[_DUPLICATE_QUERY] == _FIXTURE_MATCHED_SECTIONS
+        assert f"- `{_DUPLICATE_QUERY}`: {_FIXTURE_MATCHED_SECTIONS}" in out
+
+    def test_a_verbose_run_logs_one_single_line_record_per_removed_section(
+        self,
+        duplicate_corpus_caller: Path,
+        capsys: pytest.CaptureFixture,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level("DEBUG", logger="projctl.handlers.docs_search"):
+            _search_fixture(duplicate_corpus_caller, capsys)
+
+        records = [ln for ln in caplog.text.splitlines() if "search docs: removed" in ln]
+        assert len(records) == _PLANTED_IDENTICAL + _PLANTED_REVISIONS
+        stale = next(ln for ln in records if "reviews/00/code-review.md" in ln)
+        assert "stale revision" in stale
+        assert "§Code review" in stale
+        assert (
+            "kept=caller/planning/goal/milestone-01/issues/001-widget/reviews/code-review.md"
+            in stale
+        )
+
+    def test_a_directory_name_holding_a_newline_still_yields_one_line_per_record(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write(tmp_path / "planning" / "notes.md", "# Notes\nsysroot\n")
+        _write(tmp_path / "planning" / "we\nird\n## forged" / "notes.md", "# Notes\nsysroot\n")
+
+        with caplog.at_level("DEBUG", logger="projctl.handlers.docs_search"):
+            DocsSearchHandler(repo_root=tmp_path).search("sysroot")
+        capsys.readouterr()
+
+        records = [ln for ln in caplog.text.splitlines() if "removed" in ln or "forged" in ln]
+        assert len(records) == 1
+        assert "identical" in records[0]
+        assert "we ird ## forged/notes.md" in records[0]
+
+    def test_a_removed_duplicate_does_not_shift_the_order_pinned_head_then_tail(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        _write(
+            tmp_path / "planning" / "a" / "observed-failures.md",
+            "## 2026-01-01 open one\n**Status:** open\nsysroot\n",
+        )
+        _write(tmp_path / "planning" / "b" / "notes.md", "sysroot sysroot strong match\n")
+        _write(tmp_path / "planning" / "c" / "other.md", "sysroot sysroot strong match\n")
+        _write(
+            tmp_path / "planning" / "d" / "weak.md", "sysroot weak and long " + "pad " * 40 + "\n"
+        )
+
+        digest = DocsSearchHandler(repo_root=tmp_path).search("sysroot")
+        capsys.readouterr()
+
+        assert [sh.hit.kind for sh in digest.ranked_hits][0] == "failure"
+        assert len(digest.ranked_hits) == 3
+        assert digest.removed.identical == 1
+        tail_scores = [sh.base_score for sh in digest.ranked_hits[1:]]
+        assert tail_scores == sorted(tail_scores, reverse=True)
+
+
+@pytest.mark.integration
+class TestIdenticalSectionsOverATree:
+    def test_an_open_failure_record_keeps_its_pinned_row_over_an_identical_copy_in_another_file(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        issue = tmp_path / "planning" / "issues" / "001-x"
+        record = "# Ledger\n\n**Status:** open\n\nledgerprobe symptom\n"
+        _write(issue / "observed-failures.md", record)
+        _write(issue / "a-bundle.md", record)
+
+        digest = DocsSearchHandler(repo_root=tmp_path).search("ledgerprobe")
+        capsys.readouterr()
+
+        assert [sh.hit.kind for sh in digest.ranked_hits] == ["failure"]
+        assert digest.ranked_hits[0].hit.path == issue / "observed-failures.md"
+        assert digest.removed.identical == 1
+
+    def test_two_milestones_with_identical_status_sections_each_keep_a_roadmap_entry(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        for milestone in ("m1", "m2"):
+            _write(
+                tmp_path / "planning" / "g" / milestone / "status.md",
+                "# Status\n\n**State:** \U0001f7e2 Complete\n",
+            )
+
+        digest = DocsSearchHandler(repo_root=tmp_path).search("complete")
+        capsys.readouterr()
+
+        assert [entry.label for entry in digest.roadmap_entries] == [
+            "planning/g/m1",
+            "planning/g/m2",
+        ]
+        assert all("Complete" in entry.text for entry in digest.roadmap_entries)

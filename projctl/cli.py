@@ -374,18 +374,11 @@ def _dispatch_github_search(gh_searcher: GithubSearchHandler, args) -> int:
 
 
 def _validate_docs_search_args(args) -> str | None:
-    """Return an error message naming the offending flag/query, or None when valid.
-
-    docs takes no --state/--limit/--label (they parse successfully because
-    they are declared on the shared subparser, then mean nothing for a
-    corpus that has no platform) and rejects an empty or whitespace-only
-    query, in the same validation shape _validate_label_for_gitlab_search()
-    uses for the three existing types.
-    """
+    """Return an error naming the offending flag or query, or None when valid."""
     if args.state is not None:
         return "--state is not supported for 'docs' search"
-    if args.limit is not None:
-        return "--limit is not supported for 'docs' search"
+    if args.limit is not None and args.limit < 1:
+        return "--limit must be at least 1 for 'docs' search"
     if getattr(args, "label", None):
         return "--label is not supported for 'docs' search"
     if not args.query or not args.query.strip():
@@ -413,7 +406,9 @@ def cmd_search_docs(args) -> int:
 
     try:
         config_path = Path(args.config) if args.config else None
-        DocsSearchHandler().search(query=args.query, related=args.related, config_path=config_path)
+        DocsSearchHandler().search(
+            query=args.query, related=args.related, config_path=config_path, limit=args.limit
+        )
         return 0
     except FileNotFoundError as err:
         logger.error(str(err))
@@ -1146,7 +1141,7 @@ def _add_search_subparser(subparsers: argparse._SubParsersAction) -> None:
         "--limit",
         type=int,
         default=None,
-        help="Maximum number of results (default: 20; not" " supported for docs)",
+        help="Maximum number of results (default: 20). For docs: rows printed, no default, at least 1",
     )
     p.add_argument(
         "--label",

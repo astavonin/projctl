@@ -1,23 +1,21 @@
 # pylint: disable=too-many-lines
 # One feature, one import site: nothing outside `search docs` uses any of it,
-# so splitting the five components into modules would buy separate files and
+# so splitting the six components into modules would buy separate files and
 # no reuse. cli.py carries the same suppression for the same reason.
 """Local docs/planning corpus search — network-free, platform-independent.
 
-`projctl search docs "<query>" [--related]` ranks Markdown sections from the
-current repository's `planning/` tree and docs root (and, under `--related`,
-every project declared in `search.related`) and renders a two-part Markdown
-digest: `## Roadmap` (unranked, from `overview.md`/`status.md`) then
-`## Prior decisions`, a locator table with one row per matched unit
-(BM25-ranked; a candidate cap bounds only the quadratic diversity-reordering
-pass, not how many rows are emitted). No Config gate, no platform dispatch,
-no network — matching `ActivityHandler`'s precedent (see its module
-docstring).
+`projctl search docs "<query>" [--related] [--limit N]` ranks Markdown
+sections of the repository's planning tree and docs root (and, under
+`--related`, every project declared in `search.related`) and renders a
+roadmap block, an `N of M shown` line and a BM25-ranked locator table, one
+row per remaining matched section. `--limit` caps the rows; identical
+sections and stale revisions of a live document are removed before ranking.
+No Config gate, no platform dispatch, no network.
 
-Five components, one direction of flow (see design.md §4/§5):
+Six components, one direction of flow:
 CorpusResolver (which directories) -> SectionExtractor (which units) ->
-Bm25Ranker (in what order) + RoadmapIndex (what is live) -> DocsDigest
-(how it renders).
+duplicate removal (which units count) -> Bm25Ranker (in what order) +
+RoadmapIndex (what is live) -> DocsDigest (how it renders).
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Optional
 
 from ..config import Config, ConfigurationError, SearchConfig, probe_project_config
@@ -421,9 +419,7 @@ class Hit:
     """
 
     # pylint: disable=too-many-instance-attributes
-    # Provenance (FR-22) is four of these eight on its own — repo, kind,
-    # path, heading chain — and splitting it out would put the rendered
-    # locator one indirection away from the unit it locates.
+    # Provenance is four of these nine; splitting it out distances the locator from its unit.
 
     path: Path
     kind: str
@@ -433,6 +429,7 @@ class Hit:
     fields: dict[str, str]
     repo: str
     project_root: Path
+    opens_at_level_one: bool = False
 
 
 def _read_bold_fields(body: str) -> dict[str, str]:
@@ -450,8 +447,8 @@ def _read_bold_fields(body: str) -> dict[str, str]:
     return fields
 
 
-def _split_sections(text: str) -> tuple[list[tuple[list[str], str]], bool]:
-    """Split Markdown text into (heading_path, body) pairs, fence-aware.
+def _split_sections(text: str) -> tuple[list[tuple[list[str], str, bool]], bool]:
+    """Split Markdown text into (heading_path, body, opens_at_level_one) triples, fence-aware.
 
     A heading-like line inside a fenced block is body text, not a heading —
     the fence exclusion is the unit boundary, not a refinement of it. Content
@@ -473,6 +470,9 @@ def _split_sections(text: str) -> tuple[list[tuple[list[str], str]], bool]:
     loss in the footer rather than a silent one, which is why the simpler
     rule is kept.
 
+    `opens_at_level_one` is whether the chain's first heading is level 1, which
+    the heading cell needs to drop a document title the path cell already names.
+
     Returns:
         (sections, fence_left_open) — the second is True when the text ended
         inside a fenced block, which means every heading after that fence was
@@ -483,12 +483,12 @@ def _split_sections(text: str) -> tuple[list[tuple[list[str], str]], bool]:
     body_lines: list[str] = []
     open_fence: Optional[tuple[str, int]] = None
     started = False
-    sections: list[tuple[list[str], str]] = []
+    sections: list[tuple[list[str], str, bool]] = []
 
     def flush() -> None:
         body_text = "\n".join(body_lines).strip("\n")
         if started or body_text.strip():
-            sections.append((list(heading_path), body_text))
+            sections.append((list(heading_path), body_text, bool(stack) and stack[0][0] == 1))
 
     for raw_line in text.splitlines():
         fence_match = _FENCE_RE.match(raw_line)
@@ -559,7 +559,7 @@ class SectionExtractor:
 
         filename = path.name
         hits = []
-        for section_heading_path, body in sections:
+        for section_heading_path, body, opens_at_level_one in sections:
             kind = _classify_kind(corpus, filename, section_heading_path)
             fields = _read_bold_fields(body) if kind in _FIELD_BEARING_KINDS else {}
             hits.append(
@@ -572,6 +572,7 @@ class SectionExtractor:
                     fields=fields,
                     repo=repo,
                     project_root=project_root,
+                    opens_at_level_one=opens_at_level_one,
                 )
             )
         return hits
@@ -592,6 +593,116 @@ class SectionExtractor:
         read" from "read and found to be partial" (§5.6).
         """
         return self._read_faults
+
+
+# Duplicate removal: stale revisions, then identical sections
+
+
+@dataclass(frozen=True)
+class RemovalCounts:
+    """How many sections each removal step dropped, kept apart in the footer."""
+
+    identical: int = 0
+    revisions: int = 0
+
+
+_HoldersKey = tuple[Path, str, tuple[str, ...]]
+
+
+def _live_counterparts(hit: Hit, holders: dict[_HoldersKey, dict[Path, list[Hit]]]) -> list[Hit]:
+    """Return the sections of `hit`'s live document holding its heading chain, or none."""
+    by_dir = holders[(hit.project_root, hit.path.name, tuple(hit.heading_path))]
+    for ancestor in reversed(hit.path.parent.parents):
+        if ancestor in by_dir:
+            return by_dir[ancestor]
+    return []
+
+
+def _find_stale_revisions(hits: list[Hit]) -> dict[int, Hit]:
+    """Map each stale revision's identity to the first live counterpart superseding it."""
+    holders: dict[_HoldersKey, dict[Path, list[Hit]]] = {}
+    for hit in hits:
+        if hit.heading_path:
+            key = (hit.project_root, hit.path.name, tuple(hit.heading_path))
+            holders.setdefault(key, {}).setdefault(hit.path.parent, []).append(hit)
+
+    stale: dict[int, Hit] = {}
+    for hit in hits:
+        if not hit.heading_path:
+            continue
+        counterparts = _live_counterparts(hit, holders)
+        if counterparts and all(counterpart.body != hit.body for counterpart in counterparts):
+            stale[id(hit)] = counterparts[0]
+    return stale
+
+
+def _keeper_rank(hit: Hit) -> tuple[bool, int, str]:
+    """Rank group members: pinnable kinds first, then fewest path components, then `repo/path`."""
+    relative = _relative_display(hit.path, hit.project_root)
+    return (
+        hit.kind not in _PINNABLE_KINDS,
+        len(PurePosixPath(relative).parts),
+        f"{hit.repo}/{relative}",
+    )
+
+
+def _find_identical_duplicates(hits: list[Hit]) -> dict[int, Hit]:
+    """Map each removed section's identity to the keeper of its heading-chain-and-body group."""
+    groups: dict[tuple[tuple[str, ...], str], list[Hit]] = {}
+    for hit in hits:
+        groups.setdefault((tuple(hit.heading_path), hit.body), []).append(hit)
+
+    keeper_of: dict[int, Hit] = {}
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        keeper = min(members, key=_keeper_rank)
+        keeper_of.update({id(member): keeper for member in members if member is not keeper})
+    return keeper_of
+
+
+def _removal_locator(hit: Hit) -> str:
+    """Render a hit's `repo/path` for the debug channel, collapsed to one line."""
+    return _one_line(f"{hit.repo}/{_relative_display(hit.path, hit.project_root)}")
+
+
+def _log_removals(hits: list[Hit], stale: dict[int, Hit], keeper_of: dict[int, Hit]) -> None:
+    """Log one debug record per removed section: its step, its place and its keeper."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    for hit in hits:
+        if id(hit) in stale:
+            step = "stale revision"
+            counterpart = stale[id(hit)]
+            keeper = keeper_of.get(id(counterpart), counterpart)
+        elif id(hit) in keeper_of:
+            step = "identical"
+            keeper = keeper_of[id(hit)]
+        else:
+            continue
+        logger.debug(
+            "search docs: removed %s %s §%s kept=%s",
+            step,
+            _removal_locator(hit),
+            _one_line(" › ".join(hit.heading_path)),
+            _removal_locator(keeper),
+        )
+
+
+def _remove_in_steps(hits: list[Hit]) -> tuple[list[Hit], list[Hit], RemovalCounts]:
+    """Run both removal steps; return the sections left after each, plus the counts."""
+    stale = _find_stale_revisions(hits)
+    after_revisions = [hit for hit in hits if id(hit) not in stale]
+    keeper_of = _find_identical_duplicates(after_revisions)
+    _log_removals(hits, stale, keeper_of)
+    kept = [hit for hit in after_revisions if id(hit) not in keeper_of]
+    return after_revisions, kept, RemovalCounts(identical=len(keeper_of), revisions=len(stale))
+
+
+def remove_duplicates(hits: list[Hit]) -> tuple[list[Hit], RemovalCounts]:
+    """Drop stale revisions, then identical sections, from every extracted section."""
+    _after_revisions, kept, removed = _remove_in_steps(hits)
+    return kept, removed
 
 
 # ---------------------------------------------------------------------------
@@ -1323,13 +1434,10 @@ def _walk_corpus_roots(roots: list[CorpusRoot]) -> tuple[list[tuple[CorpusRoot, 
 
 @dataclass(frozen=True)
 class DocsDigest:
-    """Frozen digest result: a roadmap block, a locator table, and the footer.
+    """Frozen digest result: roadmap block, printed rows, the matched total and the footer."""
 
-    `matched_unit_total` is an output contract, not a derived convenience
-    (§5.6): a consumer that pastes only a slice of `ranked_hits` reads its own
-    "N of M shown" line's M from here, never from a row count, so the field
-    must hold even when the caller reads a truncated `ranked_hits`.
-    """
+    # pylint: disable=too-many-instance-attributes
+    # Eight is the digest's whole result; grouping them distances each footer from its renderer.
 
     roadmap_entries: list[RoadmapEntry]
     ranked_hits: list[ScoredHit]
@@ -1338,6 +1446,7 @@ class DocsDigest:
     resolved_projects: list[ResolvedProject]
     skips: list[Skip]
     zero_related: bool
+    removed: RemovalCounts
 
     def render_markdown(self) -> str:
         """Render the full digest: Roadmap, then the locator table, then the footer."""
@@ -1345,6 +1454,8 @@ class DocsDigest:
         parts.extend(_render_roadmap_entry(entry) for entry in self.roadmap_entries)
         parts.append("")
         parts.append("## Prior decisions")
+        parts.append("")
+        parts.append(f"{len(self.ranked_hits)} of {self.matched_unit_total} shown")
         parts.append("")
         parts.append("| " + " | ".join(_TABLE_COLUMNS) + " |")
         parts.append("|" + "|".join(["---"] * len(_TABLE_COLUMNS)) + "|")
@@ -1401,6 +1512,13 @@ def _provenance(hit: Hit) -> tuple[str, str, str]:
 _TABLE_COLUMNS = ("score", "tier", "repo", "path", "heading")
 
 
+def _heading_cell_chain(hit: Hit) -> list[str]:
+    """Return the chain the heading cell shows: the level-1 title is dropped when deeper headings follow."""
+    if hit.opens_at_level_one and len(hit.heading_path) > 1:
+        return hit.heading_path[1:]
+    return hit.heading_path
+
+
 def _render_table_row(scored: ScoredHit) -> str:
     """Render one matched unit as a five-column Markdown table row (§5.6).
 
@@ -1410,7 +1528,7 @@ def _render_table_row(scored: ScoredHit) -> str:
     reports. The two coincide only where decay left a row unchanged.
     """
     repo, tier, path = _provenance(scored.hit)
-    heading = " › ".join(scored.hit.heading_path)
+    heading = " › ".join(_heading_cell_chain(scored.hit))
     cells = (f"{scored.base_score:.3g}", tier, repo, path, heading)
     return "| " + " | ".join(_escape_cell(cell) for cell in cells) + " |"
 
@@ -1456,10 +1574,6 @@ def _render_footer(digest: DocsDigest) -> str:
     lines = [
         "---",
         "",
-        "### Matched units",
-        "",
-        f"- {digest.matched_unit_total} unit(s) matched",
-        "",
         "### Resolved corpus",
         "",
     ]
@@ -1471,6 +1585,12 @@ def _render_footer(digest: DocsDigest) -> str:
         lines.append(
             f"- {_one_line(label)}: {roots_desc} — {project.indexed_files} indexed file{plural}"
         )
+
+    lines.append("")
+    lines.append("### Duplicates removed")
+    lines.append("")
+    lines.append(f"- {digest.removed.identical} identical section(s)")
+    lines.append(f"- {digest.removed.revisions} stale revision(s)")
 
     lines.append("")
     lines.append("### Query token document frequency")
@@ -1500,21 +1620,19 @@ def _assemble_digest(
     resolved_projects: list[ResolvedProject],
     skips: list[Skip],
     zero_related: bool,
+    limit: Optional[int],
+    removed: RemovalCounts,
 ) -> DocsDigest:
-    """Assemble a DocsDigest from its already-computed parts.
-
-    Every matched unit reaches the table (§5.6), so the matched-unit-total
-    contract is simply the emitted row count — there is no drop or omission
-    left that could make the two diverge.
-    """
+    """Assemble a DocsDigest from the whole ranked list: M is its length, rows its first `limit`."""
     return DocsDigest(
         roadmap_entries=roadmap_entries,
-        ranked_hits=ranked_hits,
+        ranked_hits=ranked_hits if limit is None else ranked_hits[:limit],
         matched_unit_total=len(ranked_hits),
         doc_frequency=doc_frequency,
         resolved_projects=resolved_projects,
         skips=skips,
         zero_related=zero_related,
+        removed=removed,
     )
 
 
@@ -1544,12 +1662,29 @@ def _log_resolved_roots(roots: list[CorpusRoot]) -> None:
         )
 
 
-class DocsSearchHandler:
-    """Searches the local planning/docs corpora and renders a bounded digest.
+def _extract_corpus(
+    extractor: SectionExtractor, file_pairs: list[tuple[CorpusRoot, Path]]
+) -> tuple[list[Hit], dict[Path, int]]:
+    """Extract every walked file, counting per project the files read without a fault."""
+    hits: list[Hit] = []
+    indexed_files: dict[Path, int] = {}
+    for root, path in file_pairs:
+        faults_before = extractor.read_faults()
+        hits.extend(
+            extractor.extract(
+                path,
+                corpus=root.corpus,
+                repo=root.repo,
+                project_root=root.project_root,
+            )
+        )
+        if extractor.read_faults() == faults_before:
+            indexed_files[root.project_root] = indexed_files.get(root.project_root, 0) + 1
+    return hits, indexed_files
 
-    No Config gate, no platform dispatch, no network — matching
-    ActivityHandler's precedent (see its module docstring).
-    """
+
+class DocsSearchHandler:
+    """Searches the local corpora and renders a deduplicated, optionally capped digest."""
 
     # pylint: disable=too-few-public-methods
     # One public entry point (search()), matching ActivityHandler's precedent;
@@ -1567,23 +1702,15 @@ class DocsSearchHandler:
         self._repo_root = repo_root
 
     def search(
-        self, query: str, related: bool = False, config_path: Optional[Path] = None
+        self,
+        query: str,
+        related: bool = False,
+        config_path: Optional[Path] = None,
+        limit: Optional[int] = None,
     ) -> DocsDigest:
-        """Resolve corpora, extract, rank, assemble a digest; print it; return it.
-
-        Args:
-            query: Non-empty, non-whitespace-only query text.
-            related: Also search every project declared in search.related.
-            config_path: Explicit --config path for the caller's own config.
-
-        Raises:
-            PlatformError: Not in a git repository (only when repo_root was
-                not injected), or git is not installed.
-            FileNotFoundError: An explicitly named --config path is absent.
-            OSError: The caller's own config file cannot be read.
-            ConfigurationError: The caller's own search: section is malformed.
-            yaml.YAMLError: The caller's own config file is not valid YAML.
-        """
+        """Resolve, extract, deduplicate, rank, print and return the digest; `limit` < 1 raises ValueError."""
+        if limit is not None and limit < 1:
+            raise ValueError(f"--limit must be at least 1 for 'docs' search, got {limit}")
         repo_root = (self._repo_root or get_repo_root(context="'projctl search docs'")).resolve()
 
         resolver = CorpusResolver(repo_root, config_path)
@@ -1592,22 +1719,9 @@ class DocsSearchHandler:
         file_pairs, walk_skips = _walk_corpus_roots(roots)
 
         extractor = SectionExtractor()
-        hits: list[Hit] = []
-        indexed_files: dict[Path, int] = {}
-        for root, path in file_pairs:
-            faults_before = extractor.read_faults()
-            hits.extend(
-                extractor.extract(
-                    path,
-                    corpus=root.corpus,
-                    repo=root.repo,
-                    project_root=root.project_root,
-                )
-            )
-            if extractor.read_faults() == faults_before:
-                indexed_files[root.project_root] = indexed_files.get(root.project_root, 0) + 1
-
-        roadmap_entries = RoadmapIndex().entries(hits, repo_root)
+        hits, indexed_files = _extract_corpus(extractor, file_pairs)
+        after_revisions, hits, removed = _remove_in_steps(hits)
+        roadmap_entries = RoadmapIndex().entries(after_revisions, repo_root)
 
         ranker = Bm25Ranker(hits, query)
         ranked = ranker.rank()
@@ -1623,6 +1737,8 @@ class DocsSearchHandler:
             ],
             skips=all_skips,
             zero_related=related and resolver.zero_related(),
+            limit=limit,
+            removed=removed,
         )
 
         print(digest.render_markdown())
