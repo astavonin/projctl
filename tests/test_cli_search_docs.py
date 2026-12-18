@@ -40,10 +40,28 @@ class TestDocsFlagValidation:
         assert rc == 1
         assert "--state" in capsys.readouterr().err
 
-    def test_limit_is_rejected_under_docs(self, capsys: pytest.CaptureFixture) -> None:
-        rc = main(["search", "docs", "q", "--limit", "5"])
+    @pytest.mark.parametrize("limit", ["0", "-1"])
+    def test_a_limit_below_one_is_refused_before_the_handler_is_built(
+        self, limit: str, capsys: pytest.CaptureFixture
+    ) -> None:
+        with patch("projctl.cli.DocsSearchHandler") as mock_handler_cls:
+            rc = main(["search", "docs", "q", "--limit", limit])
+        captured = capsys.readouterr()
         assert rc == 1
-        assert "--limit" in capsys.readouterr().err
+        assert "--limit must be at least 1" in captured.err
+        assert captured.out == ""
+        mock_handler_cls.assert_not_called()
+
+    @pytest.mark.parametrize("limit", [1, 40])
+    def test_a_limit_of_one_or_more_reaches_the_handler(self, limit: int) -> None:
+        args = _docs_args()
+        args.limit = limit
+        with patch("projctl.cli.DocsSearchHandler") as mock_handler_cls:
+            rc = cmd_search(args)
+        assert rc == 0
+        mock_handler_cls.return_value.search.assert_called_once_with(
+            query="q", related=False, config_path=None, limit=limit
+        )
 
     def test_empty_query_is_rejected(self, capsys: pytest.CaptureFixture) -> None:
         rc = main(["search", "docs", ""])
@@ -60,7 +78,7 @@ class TestDocsFlagValidation:
             rc = cmd_search(_docs_args(query="cross toolchain sysroot"))
         assert rc == 0
         mock_handler_cls.return_value.search.assert_called_once_with(
-            query="cross toolchain sysroot", related=False, config_path=None
+            query="cross toolchain sysroot", related=False, config_path=None, limit=None
         )
 
     def test_an_explicit_config_path_reaches_the_handler(self, tmp_path: Path) -> None:
@@ -69,7 +87,7 @@ class TestDocsFlagValidation:
             rc = cmd_search(_docs_args(query="q", config=str(cfg)))
         assert rc == 0
         mock_handler_cls.return_value.search.assert_called_once_with(
-            query="q", related=False, config_path=cfg
+            query="q", related=False, config_path=cfg, limit=None
         )
 
 
@@ -669,3 +687,35 @@ def caplog_scope():
         yield _Captured()
     finally:
         root.removeHandler(handler)
+
+
+@pytest.mark.integration
+class TestDocsSearchLimitThroughMain:
+    def test_a_limit_caps_the_rows_and_states_the_uncapped_total(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        with patch(
+            "projctl.handlers.docs_search.get_repo_root", return_value=duplicate_corpus_caller
+        ):
+            rc = main(["search", "docs", "widgetprobe", "--related", "--limit", "2"])
+
+        out = capsys.readouterr().out
+        rows = [
+            ln for ln in out.split("|---|---|---|---|---|\n", 1)[1].split("\n\n")[0].splitlines()
+        ]
+        assert rc == 0
+        assert "2 of 8 shown" in out
+        assert len(rows) == 2
+
+    def test_a_limit_of_zero_exits_one_naming_the_flag_and_prints_nothing_on_stdout(
+        self, duplicate_corpus_caller: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        with patch(
+            "projctl.handlers.docs_search.get_repo_root", return_value=duplicate_corpus_caller
+        ):
+            rc = main(["search", "docs", "widgetprobe", "--limit", "0"])
+
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "--limit must be at least 1" in captured.err
+        assert captured.out == ""

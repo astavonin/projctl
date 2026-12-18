@@ -383,16 +383,23 @@ projctl search milestones "v1.0" --state active
 Search the current repository's `planning/` tree and docs root — and, with `--related`, every project
 declared in `search.related` — for prior decisions, observed-failure records, and the current roadmap.
 Network-free, platform-independent: no config file is required, no GitLab/GitHub API call is made, and
-`--state`/`--limit`/`--label` (meaningless for a corpus with no platform) are rejected if given.
+`--state`/`--label` (meaningless for a corpus with no platform) are rejected if given; `--limit` is honoured.
 
 ```bash
 projctl search docs "cross toolchain sysroot"
-projctl search docs "cross toolchain sysroot" --related
+projctl search docs "cross toolchain sysroot" --related --limit 40
 ```
 
-Every Markdown section under both corpora is classified into `failure`, `alternative`, `constraint`, `docs`, `roadmap`, or the `untyped` fallback tier (most of any corpus — see design.md), scored with a hand-rolled BM25 plus a heading-match boost, cut to a fixed candidate cap by base score — plus every open-failure record, which is exempt from the cut and pinned ahead of the rest — and rendered as a ~1,000-word, two-part digest: `## Roadmap` (unranked, folded from `overview.md`/`status.md`) then `## Prior decisions` (relevance-ranked). Each half renders in three tiers against its own share: a unit that fits emits its full entry, a unit over the remaining share degrades to a locator (path + heading chain, no body) rather than being truncated, and units past an exhausted share are dropped and counted — so the digest is sized by the budget rather than by how many units matched. The footer names the resolved corpus, each query token's document frequency, every skipped path with its reason, how many entries each half dropped for want of budget, and how many the candidate cap left unranked — nothing is silently omitted, and the two causes are never summed into one number.
+Every Markdown section under both corpora is classified into `failure`, `alternative`, `constraint`, `docs`, `roadmap`, or the `untyped` fallback tier (most of any corpus — see design.md), then passes through one built-in duplicate-removal pass before the roadmap and the ranking see it, so the ranker's statistics and the open-failure pins describe the deduplicated set:
 
-`projctl --verbose search docs "<query>"` turns on the debug channel — every resolved corpus root with its origin, every skipped path with its reason, and the score components of each unit that matched a query token, including the ones the digest did not show. The digest carries no error channel of its own, so this is the route to answering why an expected document did not appear.
+- **Stale revision** — a section in a same-named file below the live document's directory, in the same project, with the live document's heading chain and a body no section of the live document holds under that chain. The live document is the shallowest same-named file of the project in an enclosing directory that holds the chain.
+- **Identical** — sections with the same heading chain and the same body leave one row, kept at the member with the fewest path components below its project root (ties go to the lexicographically first `repo/path`). Distinct documents in sibling or unrelated directories, or in another project, keep their rows unless chain and body both match.
+
+Removal reads no configuration. A frozen `open` copy of a failure record therefore never pins; only an `open` record left after removal does. The survivors are scored with a hand-rolled BM25 plus a heading-match boost, cut to a fixed candidate cap by base score — plus every open-failure record, which is exempt from the cut and pinned ahead of the rest — and rendered as `## Roadmap` (unranked, folded from `overview.md`/`status.md`) then `## Prior decisions`: an `N of M shown` line, then one table row per section. M counts every matched section left after removal and N the rows printed; `--limit N` (at least 1, refused earlier otherwise, before any filesystem work) prints the first N rows of the ranked order, pins counting against the cap. A run without `--limit` prints every remaining section. The heading cell omits the document's level-1 title when deeper headings follow.
+
+The footer names the resolved corpus, how many sections removal dropped (`### Duplicates removed`, identical sections and stale revisions counted apart), each query token's document frequency, and every skipped path with its reason — nothing is silently omitted.
+
+`projctl --verbose search docs "<query>"` turns on the debug channel — every resolved corpus root with its origin, every skipped path with its reason, and the score components of each unit that matched a query token, including the ones the digest did not show, and one record per section duplicate removal dropped (step, path and heading chain, and the keeper's path). The digest carries no error channel of its own, so this is the route to answering why an expected document did not appear.
 
 **Handler:** `handlers/docs_search.py` — `DocsSearchHandler` class
 

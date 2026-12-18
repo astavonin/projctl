@@ -24,12 +24,17 @@ The `comment` command is the bridge between a `code-review.md` artifact and the 
 `projctl search docs "cross toolchain sysroot"` ranks the current repository's `planning/` tree and
 docs root — and, with `--related`, every project declared in `search.related` — into a locator table
 of prior decisions plus the current roadmap. It runs offline: no config file, no network call, and no
-platform gate, unlike the other `search` types. Every matched unit reaches the table as one row (score,
-tier, repo, path, heading); the fixed candidate cap only bounds how many of the best-scoring units pass
-through the quadratic diversity-reordering pass, not how many rows are emitted. The footer's
-`### Matched units` line names the total, which always equals the table's row count.
+platform gate, unlike the other `search` types. Each remaining matched section is one row (score,
+tier, repo, path, heading); the heading cell omits a document's level-1 title when deeper headings
+follow. `--limit N` (at least 1) prints the first N rows of the ranked order, and the line `N of M shown`
+above the table states how many sections matched, so a capped run still reports the total. Identical
+sections (same heading chain and body) and stale revisions of a live document — a section in a
+same-named file below the live document's directory whose body the live document does not hold — leave
+the table before ranking, with no configuration; the footer's `### Duplicates removed` counts both. The
+fixed candidate cap only bounds how many of the best-scoring sections pass through the quadratic
+diversity-reordering pass.
 
-`projctl --verbose search docs "<query>"` turns on the debug channel — every resolved corpus root with its origin, every skipped path with its reason, and the score components of every unit that matched a query token. The digest carries no error channel of its own, so this is the route to answering why an expected document did not appear.
+`projctl --verbose search docs "<query>"` turns on the debug channel — every resolved corpus root with its origin, every skipped path with its reason, and the score components of every unit that matched a query token, and every section duplicate removal dropped with its keeper. The digest carries no error channel of its own, so this is the route to answering why an expected document did not appear.
 
 ### Planning sync
 
