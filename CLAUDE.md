@@ -729,6 +729,10 @@ rsync -av --inplace --delete \
 
 ## Development
 
+### Branching
+
+This repo is trunk-only: `main` is the only long-lived branch, and there are no feature branches or merge requests. Commit to `main` directly and push it; a fix amends the commit rather than adding one.
+
 ### Setup (first time only)
 
 ```bash
