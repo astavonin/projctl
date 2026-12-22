@@ -2,7 +2,7 @@
 
 import json
 import logging
-from typing import List, Optional
+from typing import Callable, List, Optional, Set
 
 from ..config import Config
 from ..utils.gh_runner import run_gh_command
@@ -115,9 +115,57 @@ class GithubUpdater:
             milestone=milestone,
         )
 
+    def resolve_add_blocker(self, ref: str, blocker_ref: str) -> Callable[[], None]:
+        """Look up the `ref` blocked-by `blocker_ref` link; the returned call adds it."""
+        number = self._parse_number(ref, prefix="#")
+        blocker = self._parse_number(blocker_ref, prefix="#")
+        endpoint = self._blocked_by_endpoint(number)
+        if self.dry_run:
+            return lambda: print(f"[DRY RUN] Would POST {endpoint} (blocked by #{blocker})")
+        blocker_id = self._issue_id(blocker)
+        if blocker_id in self._current_blockers(number):
+            return lambda: print(
+                f"Issue #{number} is already blocked by #{blocker}; left unchanged"
+            )
+
+        def write() -> None:
+            run_gh_command(["api", "-X", "POST", endpoint, "-F", f"issue_id={blocker_id}"])
+            print(f"✓ Issue #{number} is now blocked by #{blocker}")
+
+        return write
+
+    def resolve_remove_blocker(self, ref: str, blocker_ref: str) -> Callable[[], None]:
+        """Find the `ref` blocked-by `blocker_ref` link, even on dry-run; the call deletes it."""
+        number = self._parse_number(ref, prefix="#")
+        blocker = self._parse_number(blocker_ref, prefix="#")
+        blocker_id = self._issue_id(blocker)
+        if blocker_id not in self._current_blockers(number):
+            raise ValueError(f"No blocked-by link from issue #{number} to #{blocker}")
+        endpoint = f"{self._blocked_by_endpoint(number)}/{blocker_id}"
+        if self.dry_run:
+            return lambda: print(f"[DRY RUN] Would DELETE {endpoint} (blocked by #{blocker})")
+
+        def write() -> None:
+            run_gh_command(["api", "-X", "DELETE", endpoint])
+            print(f"✓ Removed blocked-by link from issue #{number} to #{blocker}")
+
+        return write
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _blocked_by_endpoint(self, number: str) -> str:
+        return f"repos/{self.repo}/issues/{number}/dependencies/blocked_by"
+
+    def _issue_id(self, number: str) -> int:
+        """Return the database id the dependencies API keys by; numbers repeat across repos."""
+        return int(json.loads(run_gh_command(["api", f"repos/{self.repo}/issues/{number}"]))["id"])
+
+    def _current_blockers(self, number: str) -> Set[int]:
+        """Return the database ids of the issues blocking `number`."""
+        output = run_gh_command(["api", f"{self._blocked_by_endpoint(number)}?per_page=100"])
+        return {int(item["id"]) for item in json.loads(output or "[]")}
 
     def _validate_labels_add(self, labels_add: Optional[List[str]]) -> None:
         """Raise ValueError if any label in labels_add is not in the allowed list."""

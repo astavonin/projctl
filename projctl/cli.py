@@ -10,7 +10,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 try:
     import yaml
@@ -691,6 +691,36 @@ def cmd_pipeline_debug(args) -> int:
         return 1
 
 
+def _has_github_issue_edit(args) -> bool:
+    """Return True if any flag other than the blocker pair was given for a GitHub issue."""
+    return any(
+        [
+            args.state,
+            args.title,
+            args.description,
+            args.add_label,
+            args.remove_label,
+            args.assignee,
+            args.milestone,
+            getattr(args, "epic", None),
+            getattr(args, "due_date", None),
+            getattr(args, "weight", None) is not None,
+        ]
+    )
+
+
+def _resolve_github_blockers(
+    updater: GithubUpdater, ref: str, add_blocker: Optional[str], remove_blocker: Optional[str]
+) -> List[Callable[[], None]]:
+    """Run every blocker lookup up front, so a failed one aborts before the issue is edited."""
+    writes = []
+    if remove_blocker is not None:
+        writes.append(updater.resolve_remove_blocker(ref, remove_blocker))
+    if add_blocker is not None:
+        writes.append(updater.resolve_add_blocker(ref, add_blocker))
+    return writes
+
+
 # pylint: disable=too-many-return-statements,too-many-branches
 # cmd_update validates resource-type-specific flags and at least one update
 # field before delegating, making multiple early returns and branches necessary.
@@ -730,10 +760,21 @@ def _cmd_update_github(args, config) -> int:
         logger.error("--no-milestone (clear milestone) is not supported on GitHub")
         return 1
 
+    add_blocker = getattr(args, "add_blocker", None)
+    remove_blocker = getattr(args, "remove_blocker", None)
+    for flag, value in (("--add-blocker", add_blocker), ("--remove-blocker", remove_blocker)):
+        if value is not None and not value.strip():
+            logger.error("%s requires a non-empty issue reference", flag)
+            return 1
+    if resource_type != "issue" and (add_blocker is not None or remove_blocker is not None):
+        logger.error("--add-blocker and --remove-blocker are only valid for issue resources")
+        return 1
+
     updater = GithubUpdater(config=config, dry_run=args.dry_run)
 
     try:
         if resource_type == "issue":
+            blocker_writes = _resolve_github_blockers(updater, ref, add_blocker, remove_blocker)
             updater.update_issue(
                 ref,
                 state=args.state,
@@ -743,6 +784,11 @@ def _cmd_update_github(args, config) -> int:
                 assignee=args.assignee,
                 milestone=args.milestone,
             )
+            for write in blocker_writes:
+                write()
+            # Blocker calls print their own outcome; a generic line could claim a no-op edit.
+            if blocker_writes and not _has_github_issue_edit(args):
+                return 0
         elif resource_type in ("mr", "pr"):
             updater.update_pr(
                 ref,
