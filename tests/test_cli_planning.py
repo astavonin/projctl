@@ -2,6 +2,7 @@
 
 import json
 import logging
+import stat
 from pathlib import Path
 from typing import List
 
@@ -327,3 +328,216 @@ class TestCouldNotRead:
         monkeypatch.chdir(tmp_path)
 
         assert main(["planning", "verify"]) == 0
+
+
+@pytest.fixture(name="frozen")
+def frozen_fixture(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(ps, "_today", lambda: "2026-12-21")
+    monkeypatch.setattr(ps, "_run_git", lambda *_a: pytest.fail("git status ran"))
+    return repo
+
+
+def _record_argv(*extra: str) -> List[str]:
+    return ["planning", "record", FOLDER, *extra]
+
+
+class TestRecord:
+    @pytest.mark.parametrize(
+        "argv, line",
+        [
+            (_record_argv("k", "v"), f"written: {FOLDER}/ k"),
+            (_record_argv("k", "v", "--dry-run"), f"would write: {FOLDER}/ k"),
+            (_record_argv("on-device", "run"), f"unchanged: {FOLDER}/ on-device"),
+            (_record_argv("on-device", "run", "--dry-run"), f"unchanged: {FOLDER}/ on-device"),
+        ],
+    )
+    def test_each_outcome_prints_its_one_line_and_exits_0(
+        self, frozen: Path, capsys: pytest.CaptureFixture[str], argv: List[str], line: str
+    ) -> None:
+        code = main(argv)
+
+        assert (code, capsys.readouterr()) == (0, (f"{line}\n", ""))
+
+    def test_findings_print_on_stdout_and_exit_1(
+        self, frozen: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        (frozen / FOLDER / "design.md").write_text("no marker\n", encoding="utf-8")
+        main(["planning", "verify"])
+        verify_out = capsys.readouterr().out
+
+        code = main(_record_argv("k", "v"))
+
+        out, err = capsys.readouterr()
+        assert (code, err) == (1, "")
+        assert out == verify_out
+
+    def test_candidate_findings_print_below_the_marker_line(
+        self, frozen: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        (frozen / "planning/g/work").mkdir(parents=True)
+        (frozen / "planning/g/work/design.md").write_text("no marker\n", encoding="utf-8")
+
+        code = main(["planning", "record", "planning/g/work", "k", "v"])
+
+        out, err = capsys.readouterr()
+        assert (code, err) == (1, "")
+        assert out.splitlines() == [
+            "findings after the edit, nothing written:",
+            'planning/g/work/design.md: no "**Status:**" line within the first 20 lines'
+            " — add the header line",
+            "1 malformed planning record — fix each, then run: projctl planning verify",
+        ]
+
+    @pytest.mark.parametrize("dry_run", [[], ["--dry-run"]])
+    @pytest.mark.parametrize(
+        "argv, message",
+        [
+            (["planning", "record", "docs/x", "k", "v"], "Error: folder 'docs/x' does not start"),
+            (_record_argv("k", "v\udcff"), "Error: text is not valid UTF-8"),
+            (_record_argv("a: b", "v"), "Error: key 'a: b' holds ': '"),
+        ],
+    )
+    def test_refused_argument_exits_2_with_an_empty_stdout(
+        self,
+        frozen: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        argv: List[str],
+        message: str,
+        dry_run: List[str],
+    ) -> None:
+        code = main(argv + dry_run)
+
+        assert (code, capsys.readouterr().out) == (2, "")
+        assert message in caplog.text
+
+    def test_duplicated_key_exits_2_naming_its_lines(
+        self, frozen: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        progress = frozen / "planning/progress.md"
+        progress.write_text(PROGRESS + "  - on-device: no\n", encoding="utf-8")
+
+        code = main(_record_argv("on-device", "run"))
+
+        assert (code, capsys.readouterr().out) == (2, "")
+        assert "Error: lines 6, 7 carry on-device; keep one, then rerun" in caplog.text
+
+    def test_concurrent_change_exits_2_asking_for_a_rerun(
+        self,
+        frozen: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        changed = ps._Snapshot(b"changed", 0o644)  # noqa: SLF001 — a re-read that differs
+        monkeypatch.setattr(ps, "_reread", lambda _path: changed)
+
+        code = main(_record_argv("k", "v"))
+
+        assert (code, capsys.readouterr().out) == (2, "")
+        assert "Error: progress.md changed during the call; rerun" in caplog.text
+
+    def test_progress_unlinked_after_the_reread_is_recreated_and_exits_0(
+        self,
+        frozen: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        progress = frozen / "planning/progress.md"
+        progress.chmod(0o640)
+        real_reread = ps._reread  # noqa: SLF001 — the window under test follows the re-read
+
+        def reread_then_unlink(path: Path):
+            current = real_reread(path)
+            progress.unlink()
+            return current
+
+        monkeypatch.setattr(ps, "_reread", reread_then_unlink)
+
+        code = main(_record_argv("k", "v"))
+
+        assert (code, capsys.readouterr()) == (0, (f"written: {FOLDER}/ k\n", ""))
+        assert "  - k: v" in progress.read_text(encoding="utf-8")
+        assert stat.S_IMODE(progress.stat().st_mode) == 0o640
+
+    def test_failed_temporary_file_creation_exits_2_with_an_empty_stdout(
+        self,
+        frozen: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        def refuse(*_a, **_kw):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(ps.tempfile, "mkstemp", refuse)
+
+        code = main(_record_argv("k", "v"))
+
+        assert (code, capsys.readouterr().out) == (2, "")
+        assert "cannot write" in caplog.text
+
+    def test_symlinked_progress_exits_2(
+        self, frozen: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        progress = frozen / "planning/progress.md"
+        progress.rename(frozen / "planning/real.md")
+        progress.symlink_to(frozen / "planning/real.md")
+
+        code = main(_record_argv("k", "v"))
+
+        assert (code, capsys.readouterr().out) == (2, "")
+        assert "is a symlink; record replaces only a regular file" in caplog.text
+
+    def test_runs_with_no_config_file_present(
+        self, frozen: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path / "emptyhome"))
+        monkeypatch.chdir(tmp_path)
+
+        assert main(_record_argv("k", "v")) == 0
+
+    def test_missing_positional_is_a_usage_error(self, frozen: Path) -> None:
+        with pytest.raises(SystemExit) as caught:
+            main(["planning", "record", FOLDER, "k"])
+
+        assert caught.value.code == 2
+
+
+_RECORD_DEBUG = (
+    "record root:",
+    "record folder:",
+    "entry for planning/g/m/issues/one spans lines 5-6",
+    "inserting after line 6",
+    "disk pass: valid",
+    "candidate pass: valid",
+)
+
+
+class TestRecordVerbose:
+    def test_verbose_run_logs_root_folder_span_edit_point_and_each_pass(
+        self, frozen: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG, logger="projctl.handlers.planning_status"):
+            main(["--verbose", *_record_argv("k", "v")])
+
+        messages = [r.getMessage() for r in caplog.records]
+        for expected in _RECORD_DEBUG:
+            assert any(expected in message for message in messages), expected
+
+    def test_replacement_logs_the_matched_line(
+        self, frozen: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.DEBUG, logger="projctl.handlers.planning_status"):
+            main(["--verbose", *_record_argv("on-device", "declined")])
+
+        assert "replacing line 6" in [r.getMessage() for r in caplog.records]
+
+    def test_plain_run_logs_none_of_them(
+        self, frozen: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="projctl.handlers.planning_status"):
+            main(_record_argv("k", "v"))
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any(e in m for e in _RECORD_DEBUG for m in messages)

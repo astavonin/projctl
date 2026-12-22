@@ -520,14 +520,14 @@ class TestFolderRules:
 
     def test_unreadable_file_is_exit_2(self, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _valid_tree(repo)
-        real_read = Path.read_bytes
+        real_open = os.open
 
-        def deny(self: Path) -> bytes:
-            if self.name == "design.md":
+        def deny(path, flags, *args, **kwargs) -> int:
+            if Path(path).name == "design.md":
                 raise PermissionError(13, "Permission denied")
-            return real_read(self)
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", deny)
+        monkeypatch.setattr(ps.os, "open", deny)
 
         with pytest.raises(PlatformError, match="design.md"):
             PlanningStatusHandler(repo).verify()

@@ -45,7 +45,7 @@ projctl/
 │   ├── merge.py               # Merge MRs, single or stacked chain (GitLab)
 │   ├── mr_handler.py          # Create merge requests (GitLab)
 │   ├── pipeline_handler.py    # Debug failed pipeline jobs (GitLab)
-│   ├── planning_status.py     # Planning tree validation and workflow-state report (offline)
+│   ├── planning_status.py     # Planning tree validation, workflow-state report and progress record (offline)
 │   ├── search.py              # Search operations (GitLab)
 │   ├── sync.py                # Planning folder sync (Google Drive)
 │   ├── timelog.py             # Report and log own time (GitLab)
@@ -775,17 +775,18 @@ projctl activity --all [DATE] [--json] [--hours H]   # every git repository in t
 
 ### Planning Status
 
-Read the `planning/` tree's workflow state, or list every malformed record in it. Offline, read-only: git is the only subprocess, no `Config` is constructed, and nothing is written.
+Read the `planning/` tree's workflow state, list every malformed record in it, or record progress into its Active list. Offline: git is the only subprocess and no `Config` is constructed. `status` and `verify` are read-only and write nothing; `record` replaces only the main checkout's `planning/progress.md`.
 
 ```bash
 projctl planning verify                  # validate; list each malformed record with the fix to make
 projctl planning status                  # one item per entry of the "## Active" section, as a table
 projctl planning status --all --json     # every issue folder, as one JSON object
+projctl planning record planning/<goal>/<N>-<slug>/ on-device run [--dry-run]
 ```
 
 `planning/` is read at the main checkout's root, from a linked worktree too, while git runs in the working directory (branch and changed paths come from there). A linked worktree of a `--separate-git-dir` repository falls back to its own toplevel, finds no `planning/` and exits 2.
 
-**Exit codes.** `0` every record valid; `1` a record is malformed (`status` prints every finding on stderr and no report, `verify` prints them on stdout); `2` could not read: usage error, git missing, outside a git work tree, no `planning/`, an unreadable path, or `git status` failing after every record validates (`status` only). Exit 2 takes precedence: no finding is printed beside it. Without `--verbose`, the same tree gives byte-identical output.
+**Exit codes** (`status`, `verify`; `record` below). `0` every record valid; `1` a record is malformed (`status` prints every finding on stderr and no report, `verify` prints them on stdout); `2` could not read: usage error, git missing, outside a git work tree, no `planning/`, an unreadable path, or `git status` failing after every record validates (`status` only). Exit 2 takes precedence: no finding is printed beside it. Without `--verbose`, the same tree gives byte-identical output.
 
 **Values pass through verbatim.** `phase` is the `**Status:**` value of the nearest `status.md`; `design`, `design_review` and `code_review` are those files' `**Status:**` values. The package compares none of them to a literal; only the ledger's four values (`open`, `covered`, `waived`, `out-of-scope`) are known.
 
@@ -809,7 +810,18 @@ projctl planning status --all --json     # every issue folder, as one JSON objec
 
 **Shared walker.** `utils/planning_tree.py` → `walk()` resolves the three planning shapes (3-layer `issues/<N>-<slug>/`, 2-layer `<goal>/<N>-<slug>/`, and the unnumbered `issues/<slug>/`) and yields file, folder and unlistable records; `activity` counts its file records, so both commands read the same shapes.
 
-**Handler:** `handlers/planning_status.py` — `PlanningStatusHandler` (`verify()`, `report()`)
+**`record <folder> <key> <text>`** writes the line `<key>: <text>`, key and text verbatim, into the Active entry of `<folder>`:
+
+- The entry is found by the canonical folder R5 resolves, so `planning/x`, `planning/x/` and a symlink to it find one entry. A folder with no entry gets `` - `<canonical folder>/` — <key>: <text> `` after the last entry's last line, or directly after `## Active` in an empty section.
+- A line's key is the text before its first `: `: on the head after the backticked path and one `— ` separator, on an indented line after its indent and one `- ` marker. The line carrying exactly the key is replaced, keeping its prefix; otherwise `  - <key>: <text>` goes below the entry's last line. A key never matches by prefix, and two lines carrying it exit 2 naming both.
+- Every byte outside the edited line, an inserted line and `**Last Updated:**` is kept: CRLF, a BOM, a missing final newline, U+2028 and form feeds. A no-op change writes nothing and keeps the date; any other sets `**Last Updated:**` to today's local date.
+- Any finding anywhere in the tree blocks the write. The validation pass runs on the disk text and on the edited text; a finding in the latter prints below `findings after the edit, nothing written:`.
+- The file is re-read and compared just before the replace, so a change made during the two passes exits 2 and survives; a change in the few system calls after that comparison is overwritten. The replace is atomic, through `planning/.progress.md.<random>.record~` (excluded from sync by `*~`), and keeps the permission bits. A symlinked `progress.md` exits 2.
+- `--dry-run` runs everything but the replace and prints `would write:` or `unchanged:`.
+- Exit 0 prints one line, `written:`, `would write:` or `unchanged:`, then `<canonical folder>/ <key>`. Exit 1: the findings on stdout. Exit 2, stdout empty: a folder not starting `planning/`, holding a backtick or a line break, or resolving to no folder strictly inside `planning/`; a key holding `: `; an empty key or text; a line break in either; non-UTF-8 input; a duplicated key; a concurrent change; a symlinked `progress.md`; a failed read or write.
+- `record` resolves the root with `require_main_checkout`, so from a linked worktree of a `--separate-git-dir` repository it exits 2 instead of writing a worktree-local file. `--verbose` logs the root, the canonical folder, the entry's line span, the matched line or insertion point, and each pass's result.
+
+**Handler:** `handlers/planning_status.py` — `PlanningStatusHandler` (`verify()`, `report()`, `record()`)
 
 ### Pipeline Debugging
 

@@ -543,9 +543,10 @@ The printed grand total is always the sum of the report's own rows, never the se
 projctl planning verify                 # list every malformed planning record with the fix to make
 projctl planning status                 # in-flight work (the "## Active" entries of planning/progress.md)
 projctl planning status --all --json    # every issue folder, as JSON
+projctl planning record planning/<goal>/<N>-<slug>/ on-device run   # add or update one keyed line of that folder's Active entry
 ```
 
-Offline and read-only (git is the only subprocess). `status` validates first and prints no report on a malformed record. Exit 0 valid, 1 malformed record (every finding printed), 2 could not read. Full reference: `projctl/CLAUDE.md`, "Planning Status".
+Offline (git is the only subprocess). `status` and `verify` are read-only; `status` validates first and prints no report on a malformed record. `record` replaces only the main checkout's `planning/progress.md`, and only when its bytes change. Exit 0 valid (`record`: written or unchanged), 1 malformed record (every finding printed, nothing written), 2 could not read or write. Full reference: `projctl/CLAUDE.md`, "Planning Status".
 
 ### Planning Folder Synchronization
 

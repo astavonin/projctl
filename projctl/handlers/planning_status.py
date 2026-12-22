@@ -1,11 +1,18 @@
-"""Read the planning tree's workflow state and verify its records; read-only, git is the only subprocess."""
+"""Read, verify and record the planning tree's workflow state; git is the only subprocess.
 
+`status` and `verify` write nothing; `record` replaces only the main checkout's progress file.
+"""
+
+import datetime
 import logging
+import os
 import re
+import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from ..exceptions import PlatformError
 from ..utils.git_helpers import get_repo_root
@@ -48,6 +55,15 @@ _SECTION_END_RE = re.compile(r"^#{1,2}(\s|$)")
 _ENTRY_RE = re.compile(r"^- `(planning/[^`]*)`(.*)$")
 _ACTIVE_HEADING = "## Active"
 _RERUN = "projctl planning verify"
+_HEAD_SEPARATOR = "— "
+_INDENTED_MARKER = "- "
+_KEY_SEPARATOR = ": "
+_PROGRESS_FILE = "progress.md"
+_TEMP_PREFIX = ".progress.md."
+_TEMP_SUFFIX = ".record~"
+
+OUTCOME_WRITTEN = "written"
+OUTCOME_UNCHANGED = "unchanged"
 
 _ENTRY_FIX = "make it an entry, indent it under one, or move it out of the section"
 _RENAME_FIX = (
@@ -89,9 +105,10 @@ class Finding:
 class PlanningRecordError(Exception):
     """Raised when the planning tree holds at least one malformed record."""
 
-    def __init__(self, findings: List[Finding]) -> None:
+    def __init__(self, findings: List[Finding], *, candidate: bool = False) -> None:
         super().__init__(f"{len(findings)} malformed planning record(s)")
         self.findings = sorted(findings, key=Finding._sort_key)
+        self.candidate = candidate
 
     def render(self) -> str:
         """Return every finding line followed by the count and the re-check command."""
@@ -186,12 +203,26 @@ def _shown(value: Optional[str]) -> str:
     return "none" if value is None else value
 
 
+@dataclass(frozen=True)
+class RecordResult:
+    """What `record()` did: OUTCOME_WRITTEN (or would, under dry_run) or OUTCOME_UNCHANGED."""
+
+    outcome: str
+    folder: str
+    key: str
+    dry_run: bool
+
+
 @dataclass
 class _Entry:
     line: int
     path: str
     text: str
     continuation: List[str] = field(default_factory=list)
+    last_line: int = 0
+
+    def __post_init__(self) -> None:
+        self.last_line = self.last_line or self.line
 
 
 def _entry_note(entry: _Entry) -> str:
@@ -203,7 +234,62 @@ def _entry_note(entry: _Entry) -> str:
 class _Progress:
     updated: Optional[str] = None
     entries: List[_Entry] = field(default_factory=list)
-    active_valid: bool = False
+    data: Optional[bytes] = None
+    lines: List[str] = field(default_factory=list)
+    updated_line: Optional[int] = None
+    active_line: Optional[int] = None
+    by_folder: Dict[str, _Entry] = field(default_factory=dict)
+
+
+def _today() -> str:
+    return datetime.date.today().isoformat()
+
+
+class _Snapshot(NamedTuple):
+    data: bytes
+    mode: int
+
+
+def _read_regular(path: Path) -> Optional[_Snapshot]:
+    """Return a regular file's bytes and permission bits, or None for any other type; OSError propagates.
+    The nonblocking open and fstat stop a FIFO swapped in after the pathname check from blocking."""
+    if path.exists() and not path.is_file():
+        return None
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st_mode = os.fstat(descriptor).st_mode
+    except OSError:
+        os.close(descriptor)
+        raise
+    if not stat.S_ISREG(st_mode):
+        os.close(descriptor)
+        return None
+    with os.fdopen(descriptor, "rb") as handle:
+        return _Snapshot(handle.read(), stat.S_IMODE(st_mode))
+
+
+def _is_symlink(path: Path) -> bool:
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError as err:
+        raise PlatformError(f"cannot read {path}: {err.strerror or err}") from err
+
+
+def _canonical_folder(root: Path, planning_real: Path, path: str) -> Tuple[Optional[str], str]:
+    """Return (problem, "") when `path` names no folder strictly inside the planning directory.
+    Else (None, folder), spelled from the resolved planning directory's name, as R5 keys it."""
+    try:
+        resolved = (root / path).resolve()
+        is_dir = resolved.is_dir()
+    except (OSError, RuntimeError):
+        return f"path {path} cannot be resolved", ""
+    if planning_real not in resolved.parents:
+        return f"path {path} does not resolve to a folder inside planning/", ""
+    if not is_dir:
+        return f"path {path} is not an existing folder", ""
+    return None, f"{PLANNING_DIR}/{resolved.relative_to(planning_real).as_posix()}"
 
 
 def find_marker(text: str) -> Tuple[Optional[int], Optional[str]]:
@@ -324,22 +410,27 @@ def _run_git(args: List[str], cwd: Path) -> str:
 class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pass object, run() is its only entry
     """One read of the planning tree that collects every malformed record it can reach."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, progress_text: Optional[str] = None) -> None:
+        """Validate under `root`; `progress_text`, when given, stands in for the progress file's content."""
         self._root = root
         self._planning = root / PLANNING_DIR
+        self._progress_text = progress_text
         self._findings: List[Finding] = []
         self._status_files: Dict[Path, Tuple[bool, Optional[str]]] = {}
+        self.progress = _Progress()
 
     def run(self) -> Validation:
         """Validate the tree; raise PlanningRecordError when any record is malformed."""
         self._require_planning_dir()
         logger.debug("planning root: %s", self._planning)
         progress = self._read_progress()
-        named, issue_folders = self._classify_folders(progress)
+        self.progress = progress
+        issue_folders = self._classify_folders(progress)
+        named = {folder: _entry_note(entry) for folder, entry in progress.by_folder.items()}
         folders = {**{path: None for path in issue_folders}, **named}
         items = [self._build_item(path, note) for path, note in sorted(folders.items())]
         if self._findings:
-            raise PlanningRecordError(self._findings)
+            raise PlanningRecordError(self._findings, candidate=self._progress_text is not None)
         active = list(named)
         return Validation(updated=progress.updated or "", active=active, items=items)
 
@@ -359,16 +450,19 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
 
     def _read(self, path: Path, rule: str) -> Optional[str]:
         """Return the file decoded, or None when absent, not UTF-8 (R11) or not a regular file (`rule`)."""
-        if path.exists() and not path.is_file():
-            self._add(rule, path, None, "is not a regular file", fix=_NOT_A_FILE_FIX)
-            return None
         try:
-            data = path.read_bytes()
+            snapshot = _read_regular(path)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as err:
             raise PlatformError(f"cannot read {path}: {err.strerror or err}") from err
+        if snapshot is None:
+            self._add(rule, path, None, "is not a regular file", fix=_NOT_A_FILE_FIX)
+            return None
+        data = snapshot.data
         logger.debug("read %s", path)
+        if rule == "R1":
+            self.progress.data = data
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError as err:
@@ -377,9 +471,9 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
             return None
 
     def _read_progress(self) -> _Progress:
-        path = self._planning / "progress.md"
-        progress = _Progress()
-        text = self._read(path, "R1")
+        path = self._planning / _PROGRESS_FILE
+        progress = self.progress
+        text = self._read(path, "R1") if self._progress_text is None else self._progress_text
         if text is None:
             if not path.exists():
                 self._add(
@@ -391,13 +485,14 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
                 )
             return progress
         lines = text.split("\n")
+        progress.lines = lines
         updated_lines, active_lines, near_lines, fence_open = self._index_progress(lines)
         if fence_open:
             self._add("R10", path, None, "a code fence is never closed", fix="close the fence")
         self._check_updated(path, lines, updated_lines, progress)
         self._check_active_heading(path, active_lines, near_lines, progress)
-        if progress.active_valid:
-            self._read_active_entries(path, lines, active_lines[0], progress)
+        if progress.active_line is not None:
+            self._read_active_entries(path, lines, progress.active_line, progress)
         return progress
 
     @staticmethod
@@ -435,12 +530,13 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
             self._add("R2", path, updated_lines[0], '"**Last Updated:**" has no value', fix=keep)
             return
         progress.updated = value
+        progress.updated_line = updated_lines[0]
 
     def _check_active_heading(
         self, path: Path, active_lines: List[int], near_lines: List[int], progress: _Progress
     ) -> None:
         if len(active_lines) == 1:
-            progress.active_valid = True
+            progress.active_line = active_lines[0]
             return
         fix = 'merge the in-flight headings into one "## Active"'
         where = ", ".join(str(number) for number in near_lines)
@@ -474,6 +570,7 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
                 progress.entries.append(_Entry(number, match.group(1), match.group(2).strip()))
             elif line[0] in " \t" and progress.entries:
                 progress.entries[-1].continuation.append(line.strip())
+                progress.entries[-1].last_line = number
             else:
                 self._not_an_entry(path, number)
 
@@ -486,8 +583,8 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
             fix=_ENTRY_FIX,
         )
 
-    def _classify_folders(self, progress: _Progress) -> Tuple[Dict[str, Optional[str]], List[str]]:
-        """Return (folders the Active entries name -> note, issue folders the walker found)."""
+    def _classify_folders(self, progress: _Progress) -> List[str]:
+        """Resolve the Active entries into `progress.by_folder`; return the walker's issue folders."""
         issue_folders: List[str] = []
         for record in walk(self._root):
             if isinstance(record, UnlistableRecord):
@@ -500,41 +597,33 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
                     self._add("R6", self._root / record.path, None, problem, fix=fix)
             elif not isinstance(record, FileRecord):  # pragma: no cover - exhaustive guard
                 raise TypeError(record)
-        return self._resolve_entries(progress), issue_folders
+        self._resolve_entries(progress)
+        return issue_folders
 
-    def _resolve_entries(self, progress: _Progress) -> Dict[str, Optional[str]]:
+    def _resolve_entries(self, progress: _Progress) -> None:
         planning_real = self._planning.resolve()
-        named: Dict[str, Optional[str]] = {}
         first_line: Dict[str, int] = {}
         for entry in progress.entries:
             problem, folder = self._entry_problem(entry, planning_real, first_line)
             if problem is not None:
                 self._add(
                     "R5",
-                    self._planning / "progress.md",
+                    self._planning / _PROGRESS_FILE,
                     entry.line,
                     problem,
                     fix="correct the path or remove the entry",
                 )
                 continue
             first_line[folder] = entry.line
-            named[folder] = _entry_note(entry)
-        return named
+            progress.by_folder[folder] = entry
 
     def _entry_problem(
         self, entry: _Entry, planning_real: Path, first_line: Dict[str, int]
     ) -> Tuple[Optional[str], str]:
         """Return (problem, "") for a bad entry, else (None, the folder it resolves to)."""
-        try:
-            resolved = (self._root / entry.path).resolve()
-            is_dir = resolved.is_dir()
-        except (OSError, RuntimeError):
-            return f"path {entry.path} cannot be resolved", ""
-        if planning_real not in resolved.parents:
-            return f"path {entry.path} does not resolve to a folder inside planning/", ""
-        if not is_dir:
-            return f"path {entry.path} is not an existing folder", ""
-        folder = f"{PLANNING_DIR}/{resolved.relative_to(planning_real).as_posix()}"
+        problem, folder = _canonical_folder(self._root, planning_real, entry.path)
+        if problem is not None:
+            return problem, ""
         if folder in first_line:
             line = first_line[folder]
             return f"path {entry.path} names the folder the entry on line {line} names", ""
@@ -617,15 +706,161 @@ class _ValidationPass:  # pylint: disable=too-few-public-methods  # one-shot pas
         return open_count
 
 
+def _value_problem(name: str, value: str) -> Optional[str]:
+    if not value:
+        return f"{name} is empty"
+    if "\n" in value or "\r" in value:
+        return f"{name} holds a line break"
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return f"{name} is not valid UTF-8"
+    return None
+
+
+def _folder_problem(folder: str) -> Optional[str]:
+    if not folder.startswith(f"{PLANNING_DIR}/"):
+        return f"folder {folder!r} does not start with {PLANNING_DIR}/"
+    if "`" in folder:
+        return f"folder {folder!r} holds a backtick"
+    return _value_problem(f"folder {folder!r}", folder)
+
+
+def _input_problem(folder: str, key: str, text: str) -> Optional[str]:
+    if key and _KEY_SEPARATOR in key:
+        return f"key {key!r} holds {_KEY_SEPARATOR!r}"
+    return _folder_problem(folder) or _value_problem("key", key) or _value_problem("text", text)
+
+
+def _split_cr(line: str) -> Tuple[str, str]:
+    return (line[:-1], "\r") if line.endswith("\r") else (line, "")
+
+
+def _line_parts(content: str, head: bool) -> Tuple[str, str]:
+    """Return (prefix, body) of an entry line sans line ending; prefix + body re-splits the same.
+    A head's prefix: backticked path, whitespace, separator; an indented line's: indent, marker."""
+    if head:
+        close = content.index("`", 3) + 1
+        rest = content[close:]
+        stripped = rest.lstrip()
+        width = close + len(rest) - len(stripped)
+        if stripped.startswith(_HEAD_SEPARATOR):
+            width += len(_HEAD_SEPARATOR)
+        return content[:width], content[width:]
+    stripped = content.lstrip(" \t")
+    width = len(content) - len(stripped)
+    if stripped.startswith(_INDENTED_MARKER):
+        width += len(_INDENTED_MARKER)
+    return content[:width], content[width:]
+
+
+def _key_of(body: str) -> Optional[str]:
+    return body.split(_KEY_SEPARATOR, 1)[0] if _KEY_SEPARATOR in body else None
+
+
+def _line_key(line: str, head: bool) -> Optional[str]:
+    return _key_of(_line_parts(_split_cr(line)[0], head)[1])
+
+
+def _rewrite(line: str, head: bool, body: str) -> str:
+    content, cr = _split_cr(line)
+    return _line_parts(content, head)[0] + body + cr
+
+
+def _insert_after(lines: List[str], after: int, content: str) -> int:
+    """Insert `content` below line `after` (1-based), taking the ending above; return its index."""
+    if after < len(lines):
+        lines.insert(after, content + _split_cr(lines[after - 1])[1])
+        return after
+    cr = _split_cr(lines[after - 2])[1] if after >= 2 else ""
+    lines[after - 1] += cr
+    lines.append(content)
+    return after
+
+
+def _edit(progress: _Progress, folder: str, key: str, text: str) -> Tuple[List[str], Optional[int]]:
+    """Return the edited lines and the 0-based index of an inserted line, if one was inserted."""
+    lines = list(progress.lines)
+    body = f"{key}{_KEY_SEPARATOR}{text}"
+    entry = progress.by_folder.get(folder)
+    if entry is None:
+        after = progress.entries[-1].last_line if progress.entries else progress.active_line
+        assert after is not None  # a valid tree has exactly one Active heading
+        logger.debug("no entry for %s; inserting one after line %d", folder, after)
+        return lines, _insert_after(lines, after, f"- `{folder}/` {_HEAD_SEPARATOR}{body}")
+    logger.debug("entry for %s spans lines %d-%d", folder, entry.line, entry.last_line)
+    carriers = [
+        number
+        for number in range(entry.line, entry.last_line + 1)
+        if lines[number - 1].strip() and _line_key(lines[number - 1], number == entry.line) == key
+    ]
+    if len(carriers) > 1:
+        where = ", ".join(str(number) for number in carriers)
+        raise PlatformError(f"lines {where} carry {key}; keep one, then rerun")
+    if carriers:
+        number = carriers[0]
+        logger.debug("replacing line %d", number)
+        lines[number - 1] = _rewrite(lines[number - 1], number == entry.line, body)
+        return lines, None
+    logger.debug("inserting after line %d", entry.last_line)
+    return lines, _insert_after(lines, entry.last_line, f"  {_INDENTED_MARKER}{body}")
+
+
+def _set_updated(lines: List[str], number: int, today: str) -> None:
+    cr = _split_cr(lines[number - 1])[1]
+    lines[number - 1] = f"{_LAST_UPDATED_PREFIX} {today}{cr}"
+
+
+def _reread(path: Path) -> Optional[_Snapshot]:
+    """Re-read the progress file with the first read's checks; None when it is no longer that file."""
+    if _is_symlink(path):
+        return None
+    try:
+        return _read_regular(path)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        raise PlatformError(f"cannot read {path}: {err.strerror or err}") from err
+
+
+def _discard(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _replace_file(path: Path, text: str, mode: int) -> None:
+    """Swap `text` in for `path` atomically, with `mode`; leave no temporary file on failure."""
+    try:
+        descriptor, temp = tempfile.mkstemp(
+            prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX, dir=path.parent
+        )
+    except OSError as err:
+        raise PlatformError(f"cannot write {path}: {err.strerror or err}") from err
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except (OSError, ValueError) as err:
+        _discard(temp)
+        raise PlatformError(f"cannot write {path}: {err}") from err
+
+
 class PlanningStatusHandler:
-    """Validate the planning tree and report the work in flight; `verify()` is the validation alone."""
+    """Validate the planning tree, report the work in flight and record progress into its Active list."""
 
     def __init__(self, cwd: Optional[Path] = None) -> None:
         """Initialize with `cwd`, the directory git runs in (default Path.cwd())."""
         self._cwd = cwd or Path.cwd()
 
-    def _validate(self) -> Tuple[Path, Validation]:
-        root = get_repo_root(self._cwd, context="'projctl planning'")
+    def _validate(self, require_main_checkout: bool = False) -> Tuple[Path, Validation]:
+        root = get_repo_root(
+            self._cwd, context="'projctl planning'", require_main_checkout=require_main_checkout
+        )
         return root, _ValidationPass(root).run()
 
     def verify(self) -> Validation:
@@ -652,3 +887,50 @@ class PlanningStatusHandler:
             changed=changed,
             items=items,
         )
+
+    def record(self, folder: str, key: str, text: str, dry_run: bool = False) -> RecordResult:
+        """Add or update `<key>: <text>` in `folder`'s Active entry; PlanningRecordError on a finding.
+        PlatformError for a refused input, a duplicated key, a concurrent change or failed I/O."""
+        problem = _input_problem(folder, key, text)
+        if problem:
+            raise PlatformError(problem)
+        root = get_repo_root(self._cwd, context="'projctl planning'", require_main_checkout=True)
+        planning = root / PLANNING_DIR
+        path = planning / _PROGRESS_FILE
+        logger.debug("record root: %s", root)
+        if _is_symlink(path):
+            raise PlatformError(f"{path} is a symlink; record replaces only a regular file")
+        problem, canonical = _canonical_folder(root, planning.resolve(), folder)
+        if problem:
+            raise PlatformError(problem)
+        problem = _folder_problem(canonical)
+        if problem:
+            raise PlatformError(f"resolved {problem}")
+        logger.debug("record folder: %s", canonical)
+        progress = self._run_pass(_ValidationPass(root), "disk")
+        lines, inserted = _edit(progress, canonical, key, text)
+        if lines == progress.lines:
+            return RecordResult(OUTCOME_UNCHANGED, canonical, key, dry_run)
+        assert progress.updated_line is not None  # the disk pass raised R2 otherwise
+        updated_index = progress.updated_line - 1
+        if inserted is not None and inserted <= updated_index:
+            updated_index += 1
+        _set_updated(lines, updated_index + 1, _today())
+        candidate = "\n".join(lines)
+        self._run_pass(_ValidationPass(root, candidate), "candidate")
+        current = _reread(path)
+        if progress.data is None or current is None or current.data != progress.data:
+            raise PlatformError("progress.md changed during the call; rerun")
+        if not dry_run:
+            _replace_file(path, candidate, current.mode)
+        return RecordResult(OUTCOME_WRITTEN, canonical, key, dry_run)
+
+    @staticmethod
+    def _run_pass(validation_pass: _ValidationPass, name: str) -> _Progress:
+        try:
+            validation_pass.run()
+        except PlanningRecordError as err:
+            logger.debug("%s pass: %d finding(s)", name, len(err.findings))
+            raise
+        logger.debug("%s pass: valid", name)
+        return validation_pass.progress

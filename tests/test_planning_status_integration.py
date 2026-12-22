@@ -445,3 +445,107 @@ class TestReadOnly:
             _run(sandbox, repo, *args)
 
         assert _snapshot(repo) == before
+
+
+def _changed_paths(before: Set[Tuple[str, int, int, str]], after: Set[Tuple[str, int, int, str]]):
+    return {entry[0] for entry in before ^ after}
+
+
+class TestRecord:
+    def test_record_writes_a_line_that_verify_accepts_and_status_shows(
+        self, sandbox: Sandbox
+    ) -> None:
+        repo = _repo(sandbox, "valid")
+
+        result = _run(sandbox, repo, "record", f"{PARSER}/", "design", "approved")
+
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0,
+            f"written: {PARSER}/ design\n",
+            "",
+        )
+        assert _run(sandbox, repo, "verify").returncode == 0
+        data = json.loads(_run(sandbox, repo, "status", "--json").stdout)
+        assert data["items"][0]["note"].endswith("\n- design: approved")
+
+    def test_second_identical_record_changes_no_file(self, sandbox: Sandbox) -> None:
+        repo = _repo(sandbox, "valid")
+        _run(sandbox, repo, "record", PARSER, "design", "approved")
+        before = _snapshot(repo)
+
+        result = _run(sandbox, repo, "record", PARSER, "design", "approved")
+
+        assert result.stdout == f"unchanged: {PARSER}/ design\n"
+        assert _snapshot(repo) == before
+
+    @pytest.mark.parametrize("rule", sorted(BREAKS))
+    def test_malformed_tree_prints_verifys_findings_and_changes_no_file(
+        self, sandbox: Sandbox, rule: str
+    ) -> None:
+        repo = _repo(sandbox, "valid")
+        BREAKS[rule](repo)
+        verify = _run(sandbox, repo, "verify")
+        before = _snapshot(repo)
+
+        result = _run(sandbox, repo, "record", PARSER, "design", "approved")
+
+        assert (result.returncode, result.stdout, result.stderr) == (1, verify.stdout, "")
+        assert _snapshot(repo) == before
+
+    def test_refused_folder_exits_2_with_the_cause_on_stderr(self, sandbox: Sandbox) -> None:
+        repo = _repo(sandbox, "valid")
+        before = _snapshot(repo)
+
+        result = _run(sandbox, repo, "record", "docs/x", "k", "v")
+
+        assert (result.returncode, result.stdout) == (2, "")
+        assert "does not start with planning/" in result.stderr
+        assert _snapshot(repo) == before
+
+    def test_missing_positional_is_argparses_exit_2(self, sandbox: Sandbox) -> None:
+        repo = _repo(sandbox, "valid")
+
+        result = _run(sandbox, repo, "record", PARSER, "k")
+
+        assert (result.returncode, result.stdout) == (2, "")
+        assert "required" in result.stderr
+
+    def test_successful_record_changes_only_progress_md_and_leaves_no_temporary_file(
+        self, sandbox: Sandbox
+    ) -> None:
+        repo = _repo(sandbox, "valid")
+        before = _snapshot(repo)
+
+        _run(sandbox, repo, "record", PARSER, "design", "approved")
+
+        assert _changed_paths(before, _snapshot(repo)) == {"planning/progress.md"}
+
+    def test_linked_worktree_writes_the_main_checkouts_progress(
+        self, sandbox: Sandbox, tmp_path: Path
+    ) -> None:
+        repo = _repo(sandbox, "valid")
+        worktree = tmp_path / "wt"
+        sandbox.git(repo, "worktree", "add", "-q", "-b", "topic", str(worktree))
+        before = _snapshot(repo)
+
+        result = _run(sandbox, worktree, "record", PARSER, "design", "approved")
+
+        assert result.returncode == 0
+        assert _changed_paths(before, _snapshot(repo)) == {"planning/progress.md"}
+        assert not (worktree / "planning").exists()
+
+    def test_worktree_of_a_separate_git_dir_repository_exits_2_and_writes_nothing(
+        self, sandbox: Sandbox, tmp_path: Path
+    ) -> None:
+        repo = sandbox.init_repo("sep", "--separate-git-dir", str(tmp_path / "sep.gitdir"))
+        shutil.copytree(FIXTURES / "valid", repo, dirs_exist_ok=True)
+        _commit(sandbox, repo)
+        worktree = tmp_path / "wt"
+        sandbox.git(repo, "worktree", "add", "-q", "-b", "topic", str(worktree))
+        shutil.copytree(FIXTURES / "valid/planning", worktree / "planning")
+        before = (_snapshot(repo), _snapshot(worktree))
+
+        result = _run(sandbox, worktree, "record", PARSER, "design", "approved")
+
+        assert (result.returncode, result.stdout) == (2, "")
+        assert (_snapshot(repo), _snapshot(worktree)) == before

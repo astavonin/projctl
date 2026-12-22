@@ -24,6 +24,7 @@ from .formatters import format_fix_mr_batch
 from .handlers.activity import ActivityHandler
 from .handlers.activity_all import DEFAULT_HOURS, ActivityAllHandler, validate_hours
 from .handlers.planning_status import (
+    OUTCOME_UNCHANGED,
     SCOPE_ACTIVE,
     SCOPE_ALL,
     PlanningRecordError,
@@ -2041,27 +2042,32 @@ def cmd_activity(args) -> int:
 
 
 def _add_planning_subparser(subparsers: argparse._SubParsersAction) -> None:
-    """Register the 'planning' subcommand with status/verify sub-subcommands."""
+    """Register the 'planning' subcommand with status/verify/record sub-subcommands."""
     p = subparsers.add_parser(
         "planning",
-        help="Read and verify the planning/ tree's workflow state (offline, read-only)",
+        help="Read, verify and record the planning/ tree's workflow state (offline)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   planning verify
   planning status
   planning status --all --json
+  planning record planning/<goal>/<N>-<slug>/ on-device run --dry-run
 
-Both commands read the planning directory at the main checkout's root and write nothing;
-git is the only subprocess and no config file is needed. 'status' reports one
-item per entry of the '## Active' section of the progress file, or every
-issue folder with --all, after running the same validation as 'verify'.
+Every command reads the planning directory at the main checkout's root; git is
+the only subprocess and no config file is needed. 'status' and 'verify' write
+nothing. 'status' reports one item per entry of the '## Active' section of the
+progress file, or every issue folder with --all, after running the same
+validation as 'verify'. 'record' replaces only the main checkout's
+planning/progress.md, and only when its bytes change.
 
-Exit 0: every record valid. Exit 1: a record is malformed; every finding is
-printed ('status' on stderr, 'verify' on stdout) with the fix to make, and
-'status' prints no report. Exit 2: could not read (usage error, git missing,
-outside a git work tree, no planning/ directory, an unreadable path, or
-'git status' failing).
+Exit 0: every record valid ('record': written or unchanged). Exit 1: a record
+is malformed; every finding is printed ('status' on stderr, 'verify' and
+'record' on stdout) with the fix to make, and nothing is reported or written.
+Exit 2: could not read or write (usage error, git missing, outside a git work
+tree, no planning/ directory, an unreadable path, 'git status' failing, or for
+'record' a refused argument, a key two entry lines carry, a symlinked progress
+file, or a change to it during the call).
         """,
     )
     sub = p.add_subparsers(dest="planning_command", required=True)
@@ -2081,11 +2087,26 @@ outside a git work tree, no planning/ directory, an unreadable path, or
         help="List every malformed planning record with the fix to make",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    record_p = sub.add_parser(
+        "record",
+        help="Add or update '<key>: <text>' in a folder's '## Active' entry of planning/progress.md",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    record_p.add_argument("folder", help="Entry folder as an entry spells it, e.g. planning/g/7-x/")
+    record_p.add_argument(
+        "key", help="Line key; the entry line carrying exactly this key is replaced"
+    )
+    record_p.add_argument("text", help="Line text, written verbatim after '<key>: '")
+    record_p.add_argument(
+        "--dry-run", action="store_true", help="Validate and report the outcome; write nothing"
+    )
 
 
 def cmd_planning(args) -> int:
     """Handle the 'planning' subcommand: 0 valid, 1 malformed record, 2 could not read."""
     handler = PlanningStatusHandler()
+    if args.planning_command == "record":
+        return _planning_record(handler, args)
     verifying = args.planning_command == "verify"
     try:
         if verifying:
@@ -2103,6 +2124,26 @@ def cmd_planning(args) -> int:
         print(json.dumps(report.to_dict(), indent=2))
     else:
         report.print_table()
+    return 0
+
+
+def _planning_record(handler: PlanningStatusHandler, args) -> int:
+    """Run 'planning record': 0 written or unchanged, 1 a finding, 2 could not read or write."""
+    try:
+        result = handler.record(args.folder, args.key, args.text, dry_run=args.dry_run)
+    except PlanningRecordError as err:
+        if err.candidate:
+            print("findings after the edit, nothing written:")
+        print(err.render())
+        return 1
+    except PlatformError as err:
+        logger.error("Error: %s", err)
+        return 2
+    if result.outcome == OUTCOME_UNCHANGED:
+        label = "unchanged"
+    else:
+        label = "would write" if result.dry_run else "written"
+    print(f"{label}: {result.folder}/ {result.key}")
     return 0
 
 
@@ -2510,6 +2551,7 @@ Examples:
   %(prog)s activity --all --json
   %(prog)s planning verify
   %(prog)s planning status --all --json
+  %(prog)s planning record planning/<goal>/<N>-<slug>/ on-device run
   %(prog)s pipeline-debug
   %(prog)s pipeline-debug --job-name ota-e2e
   %(prog)s artifacts --job-id 12345 --path .build-12345/server.stdout
