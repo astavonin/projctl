@@ -29,6 +29,8 @@ from .handlers.planning_status import (
     SCOPE_ALL,
     PlanningRecordError,
     PlanningStatusHandler,
+    WriteResult,
+    complete_summary,
 )
 from .handlers.artifacts_handler import ArtifactsHandler
 from .handlers.comment import cmd_comment
@@ -2088,7 +2090,7 @@ def cmd_activity(args) -> int:
 
 
 def _add_planning_subparser(subparsers: argparse._SubParsersAction) -> None:
-    """Register the 'planning' subcommand with status/verify/record sub-subcommands."""
+    """Register 'planning' with status, verify, record and the three record-writer sub-subcommands."""
     p = subparsers.add_parser(
         "planning",
         help="Read, verify and record the planning/ tree's workflow state (offline)",
@@ -2099,21 +2101,30 @@ Examples:
   planning status
   planning status --all --json
   planning record planning/<goal>/<N>-<slug>/ on-device run --dry-run
+  planning record-status planning/<goal>/<N>-<slug>/ --phase "code review" --notes "2 findings open"
+  planning record-overview planning/<goal>/<N>-<slug>/ "status-record writers"
+  planning complete planning/<goal>/<N>-<slug>/ "merged as abc1234" \\
+      --phase merged --notes "shipped" --overview "status-record writers, merged"
 
 Every command reads the planning directory at the main checkout's root; git is
 the only subprocess and no config file is needed. 'status' and 'verify' write
 nothing. 'status' reports one item per entry of the '## Active' section of the
 progress file, or every issue folder with --all, after running the same
 validation as 'verify'. 'record' replaces only the main checkout's
-planning/progress.md, and only when its bytes change.
+planning/progress.md, and only when its bytes change. 'record-status' replaces
+the nearest status.md from the folder up to planning/, 'record-overview'
+planning/<goal>/overview.md, and 'complete' those two and planning/progress.md,
+each only when its bytes change.
 
-Exit 0: every record valid ('record': written or unchanged). Exit 1: a record
-is malformed; every finding is printed ('status' on stderr, 'verify' and
-'record' on stdout) with the fix to make, and nothing is reported or written.
-Exit 2: could not read or write (usage error, git missing, outside a git work
-tree, no planning/ directory, an unreadable path, 'git status' failing, or for
-'record' a refused argument, a key two entry lines carry, a symlinked progress
-file, or a change to it during the call).
+Exit 0: every record valid ('record': written or unchanged; the writers also
+absent, when the record has no line, row or file for the folder). Exit 1: a
+record is malformed; every finding is printed ('status' on stderr, 'verify',
+'record' and the writers on stdout) with the fix to make, and nothing is
+reported or written. Exit 2: could not read or write (usage error, git
+missing, outside a git work tree, no planning/ directory, an unreadable path,
+'git status' failing, or for 'record' and the writers a refused argument, a
+key two entry lines carry, a symlinked target file, or a change to one during
+the call; 'complete' then names the files it already replaced).
         """,
     )
     sub = p.add_subparsers(dest="planning_command", required=True)
@@ -2146,6 +2157,50 @@ file, or a change to it during the call).
     record_p.add_argument(
         "--dry-run", action="store_true", help="Validate and report the outcome; write nothing"
     )
+    _add_planning_writer_parsers(sub)
+
+
+_FOLDER_HELP = "Work item folder; any spelling resolving to it, e.g. planning/g/7-x/"
+_DRY_RUN_HELP = "Run everything but the replaces; print 'would write' for a changed file"
+
+
+def _add_planning_writer_parsers(sub: argparse._SubParsersAction) -> None:
+    """Register 'record-status', 'record-overview' and 'complete' under 'planning'."""
+    status_p = sub.add_parser(
+        "record-status",
+        help="Write a folder's phase and notes into its nearest status.md",
+        description=(
+            "In the folder's own status.md, set its **Status:** line and the **Notes:** line "
+            "below it; in a status.md above it, set the Phase and Notes cells of the row "
+            "keyed by `<folder>/`."
+        ),
+    )
+    status_p.add_argument("folder", help=_FOLDER_HELP)
+    status_p.add_argument("--phase", help="Phase value; no '|' or line break, not blank")
+    status_p.add_argument("--notes", help="Notes value; no '|' or line break")
+    status_p.add_argument("--dry-run", action="store_true", help=_DRY_RUN_HELP)
+    overview_p = sub.add_parser(
+        "record-overview",
+        help="Write a folder's line under '## Work items' in planning/<goal>/overview.md",
+    )
+    overview_p.add_argument("folder", help=_FOLDER_HELP)
+    overview_p.add_argument("text", help="Line text, written after '- `<folder>/` — '")
+    overview_p.add_argument("--dry-run", action="store_true", help=_DRY_RUN_HELP)
+    complete_p = sub.add_parser(
+        "complete",
+        help="Record a folder's completion in its status, overview and progress records",
+        description=(
+            "Write the status and overview records, then remove the folder's Active entry "
+            "and '## Next' bullets from planning/progress.md and add its finished line under "
+            "'## Recently merged'."
+        ),
+    )
+    complete_p.add_argument("folder", help=_FOLDER_HELP)
+    complete_p.add_argument("text", help="Finished line text, written after '- `<folder>/` — '")
+    complete_p.add_argument("--phase", required=True, help="Phase for the status record")
+    complete_p.add_argument("--notes", required=True, help="Notes for the status record")
+    complete_p.add_argument("--overview", required=True, help="Text for the overview record")
+    complete_p.add_argument("--dry-run", action="store_true", help=_DRY_RUN_HELP)
 
 
 def cmd_planning(args) -> int:
@@ -2153,6 +2208,8 @@ def cmd_planning(args) -> int:
     handler = PlanningStatusHandler()
     if args.planning_command == "record":
         return _planning_record(handler, args)
+    if args.planning_command in ("record-status", "record-overview", "complete"):
+        return _planning_write(handler, args)
     verifying = args.planning_command == "verify"
     try:
         if verifying:
@@ -2190,6 +2247,38 @@ def _planning_record(handler: PlanningStatusHandler, args) -> int:
     else:
         label = "would write" if result.dry_run else "written"
     print(f"{label}: {result.folder}/ {result.key}")
+    return 0
+
+
+def _planning_write(handler: PlanningStatusHandler, args) -> int:
+    """Run a record writer: 0 written, unchanged or absent, 1 a finding, 2 could not read or write."""
+    results: List[WriteResult]
+    try:
+        if args.planning_command == "record-status":
+            results = [handler.record_status(args.folder, args.phase, args.notes, args.dry_run)]
+        elif args.planning_command == "record-overview":
+            results = [handler.record_overview(args.folder, args.text, args.dry_run)]
+        else:
+            results = handler.complete(
+                args.folder,
+                args.text,
+                phase=args.phase,
+                notes=args.notes,
+                overview=args.overview,
+                dry_run=args.dry_run,
+            )
+    except PlanningRecordError as err:
+        if err.candidate:
+            print("findings after the edit, nothing written:")
+        print(err.render())
+        return 1
+    except PlatformError as err:
+        logger.error("Error: %s", err)
+        return 2
+    for result in results:
+        print(result.render())
+    if args.planning_command == "complete":
+        print(complete_summary(results))
     return 0
 
 
@@ -2598,6 +2687,9 @@ Examples:
   %(prog)s planning verify
   %(prog)s planning status --all --json
   %(prog)s planning record planning/<goal>/<N>-<slug>/ on-device run
+  %(prog)s planning record-status planning/<goal>/<N>-<slug>/ --phase "code review"
+  %(prog)s planning record-overview planning/<goal>/<N>-<slug>/ "status-record writers"
+  %(prog)s planning complete planning/<goal>/<N>-<slug>/ "merged" --phase merged --notes shipped --overview done
   %(prog)s pipeline-debug
   %(prog)s pipeline-debug --job-name ota-e2e
   %(prog)s artifacts --job-id 12345 --path .build-12345/server.stdout

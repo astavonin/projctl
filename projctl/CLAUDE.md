@@ -45,7 +45,7 @@ projctl/
 │   ├── merge.py               # Merge MRs, single or stacked chain (GitLab)
 │   ├── mr_handler.py          # Create merge requests (GitLab)
 │   ├── pipeline_handler.py    # Debug failed pipeline jobs (GitLab)
-│   ├── planning_status.py     # Planning tree validation, workflow-state report and progress record (offline)
+│   ├── planning_status.py     # Planning tree validation, workflow-state report and the record writers (offline)
 │   ├── search.py              # Search operations (GitLab)
 │   ├── sync.py                # Planning folder sync (Google Drive)
 │   ├── timelog.py             # Report and log own time (GitLab)
@@ -776,18 +776,21 @@ projctl activity --all [DATE] [--json] [--hours H]   # every git repository in t
 
 ### Planning Status
 
-Read the `planning/` tree's workflow state, list every malformed record in it, or record progress into its Active list. Offline: git is the only subprocess and no `Config` is constructed. `status` and `verify` are read-only and write nothing; `record` replaces only the main checkout's `planning/progress.md`.
+Read the `planning/` tree's workflow state, list every malformed record in it, or write its records. Offline: git is the only subprocess and no `Config` is constructed. `status` and `verify` are read-only and write nothing; `record` replaces only the main checkout's `planning/progress.md`; `record-status` replaces the nearest `status.md` from the folder up to `planning/`, `record-overview` the goal's `planning/<goal>/overview.md`, and `complete` both of those and `planning/progress.md`, each only when its bytes change.
 
 ```bash
 projctl planning verify                  # validate; list each malformed record with the fix to make
 projctl planning status                  # one item per entry of the "## Active" section, as a table
 projctl planning status --all --json     # every issue folder, as one JSON object
 projctl planning record planning/<goal>/<N>-<slug>/ on-device run [--dry-run]
+projctl planning record-status planning/<goal>/<N>-<slug>/ --phase "code review" --notes "2 findings open"
+projctl planning record-overview planning/<goal>/<N>-<slug>/ "status-record writers"
+projctl planning complete planning/<goal>/<N>-<slug>/ "merged as abc1234" --phase merged --notes shipped --overview "status-record writers, merged"
 ```
 
 `planning/` is read at the main checkout's root, from a linked worktree too, while git runs in the working directory (branch and changed paths come from there). A linked worktree of a `--separate-git-dir` repository falls back to its own toplevel, finds no `planning/` and exits 2.
 
-**Exit codes** (`status`, `verify`; `record` below). `0` every record valid; `1` a record is malformed (`status` prints every finding on stderr and no report, `verify` prints them on stdout); `2` could not read: usage error, git missing, outside a git work tree, no `planning/`, an unreadable path, or `git status` failing after every record validates (`status` only). Exit 2 takes precedence: no finding is printed beside it. Without `--verbose`, the same tree gives byte-identical output.
+**Exit codes** (`status`, `verify`; `record` and the writers below). `0` every record valid; `1` a record is malformed (`status` prints every finding on stderr and no report, `verify` prints them on stdout); `2` could not read: usage error, git missing, outside a git work tree, no `planning/`, an unreadable path, or `git status` failing after every record validates (`status` only). Exit 2 takes precedence: no finding is printed beside it. Without `--verbose`, the same tree gives byte-identical output.
 
 **Values pass through verbatim.** `phase` is the `**Status:**` value of the nearest `status.md`; `design`, `design_review` and `code_review` are those files' `**Status:**` values. The package compares none of them to a literal; only the ledger's four values (`open`, `covered`, `waived`, `out-of-scope`) are known.
 
@@ -802,10 +805,11 @@ projctl planning record planning/<goal>/<N>-<slug>/ on-device run [--dry-run]
 | R5 | each entry path resolves to a distinct existing folder inside `planning/` |
 | R6 | no folder the walker rejects (date-shaped, zero-id, over six digits, or a digit-led non-`<N>-<slug>` name inside `issues/`) |
 | R7 | `design.md`, `design-review.md`, `code-review.md` carry a `**Status:**` value within the first 20 lines |
-| R8 | every `status.md` from a validated folder up to its goal folder carries one (`**State:**` is not read) |
+| R8 | every `status.md` from a validated folder up to its goal folder carries one (`**State:**` is not read); a writer's target `status.md` that no validated folder reaches is not checked by R8 |
 | R9 | `observed-failures.md` has at least one entry, each with exactly one `**Status:**` of the four values |
 | R10 | no code fence is left open in `progress.md` or a ledger, and no ledger `## ` line sits inside a fence |
 | R11 | every file read decodes as UTF-8 |
+| R12 | a key heads one keyed line of the finished list (`## Recently merged`, case ignored) in `progress.md`; a key heads one keyed line under `## Work items` of an `overview.md`; a key fills a cell of one row of a `status.md`; a writer's target file or a validated folder's goal `overview.md` is a regular file. A keyed line is `` - `planning/<path>/` `` with the trailing `/`; keyed `## Next` bullets carry no condition. Read: every `status.md` R8 reads, each goal `overview.md` holding a validated folder, and each writer target, which R11 and R12 alone check |
 
 **JSON.** One object with the keys in `REPORT_FIELDS` (`repo`, `scope`, `updated`, `branch`, `changed`, `items`); each item has the keys in `ITEM_FIELDS` (`folder`, `note`, `phase`, `design`, `design_review`, `code_review`, `open_failures`). A null means only that a file, an entry or a branch does not exist. `branch` is null on a detached HEAD; a rename lists its new path in `changed`.
 
@@ -822,7 +826,17 @@ projctl planning record planning/<goal>/<N>-<slug>/ on-device run [--dry-run]
 - Exit 0 prints one line, `written:`, `would write:` or `unchanged:`, then `<canonical folder>/ <key>`. Exit 1: the findings on stdout. Exit 2, stdout empty: a folder not starting `planning/`, holding a backtick or a line break, or resolving to no folder strictly inside `planning/`; a key holding `: `; an empty key or text; a line break in either; non-UTF-8 input; a duplicated key; a concurrent change; a symlinked `progress.md`; a failed read or write.
 - `record` resolves the root with `require_main_checkout`, so from a linked worktree of a `--separate-git-dir` repository it exits 2 instead of writing a worktree-local file. `--verbose` logs the root, the canonical folder, the entry's line span, the matched line or insertion point, and each pass's result.
 
-**Handler:** `handlers/planning_status.py` — `PlanningStatusHandler` (`verify()`, `report()`, `record()`)
+**Record writers.** Each names the work item by its folder alone, resolved as `record` resolves it (`planning/x`, `planning/x/`, `planning/./x` and a symlink to it name one folder; a folder not starting `planning/` exits 2), in every folder shape. Each record's line is keyed by `` `<canonical folder>/` `` compared as a string: no link parsing, leaf-name match or path resolution.
+
+- **`record-status <folder> [--phase <text>] [--notes <text>] [--dry-run]`** writes the status record: the nearest `status.md` from the folder up to `planning/`, exclusive. In the folder itself, the `**Status:**` line within the first 20 lines takes the phase and the line directly below it, when it opens with `**Notes:**`, the notes; a missing Notes line is inserted there. Above the folder, the phase and notes go into the Phase and Notes cells of the table row with a cell reading exactly `` `<canonical folder>/` ``, the columns being the first header cells reading exactly `Phase` and `Notes`; only those cells change, as ` <value> `, and a cell already holding the value keeps its padding. Tables are found outside fences; an escaped `\|` stays inside its cell. The date line is left alone. Each option is optional, a call writes nothing for one it omits, and giving neither exits 2. A value holding `|`, CR or LF, and a blank phase, exit 2 before the tree is read.
+- **`record-overview <folder> <text> [--dry-run]`** writes `` - `<canonical folder>/` — <text> `` under the first `## Work items` line outside fences in `planning/<goal>/overview.md`. An existing keyed line is replaced whole, keeping only its line ending; a new one goes above the section's first non-blank line, or directly below the heading of an empty section. A file without the section gets it at its end; the file is never created.
+- **`complete <folder> <text> --phase <text> --notes <text> --overview <text> [--dry-run]`** writes the status record, then the overview record, through the primitives' edits, then `progress.md`: it removes the folder's Active entry and every bullet under `## Next` whose head is `` - `<canonical folder>/` — `` (with the indented lines below it; a bullet headed by the key with another separator, or naming the path elsewhere, stays), and adds or replaces `` - `<canonical folder>/` — <text> `` at the top of the first `## Recently merged` section (case ignored). Without that heading a new section goes after the Active section's last non-blank line. A folder with no Active entry still gets its finished line. `**Last Updated:**` is set to today only when `progress.md` changes. All three options are required; a missing one is argparse's exit 2. projctl removes no finished line: compaction stays with the callers.
+- **`absent`**: no `status.md` on the walk, no keyed row, a keyed row with no Phase or Notes cell, an in-folder `status.md` with no `**Status:**` line in its first 20 lines, or no `overview.md`. Nothing is created; the record prints `absent:` and, in `complete`, its value is discarded.
+- **Validation and the write.** Any finding anywhere in the tree blocks every write. The disk pass reads the tree plus each target file; the candidate pass validates every changed text at once. Then each changed file, in write order, is re-read and compared with the bytes the disk pass validated and replaced atomically through `.<file name>.<random>.record~` in its own directory, keeping its permission bits. A symlinked target exits 2 before any read. Every byte outside the edited lines and cells is kept: CRLF, a BOM (a line 1 opening with one matches no heading, marker or row) and a missing final newline.
+- **Output.** One line per record, in write order: `<record>: written: <folder>/ <file>`, `would write:` under `--dry-run`, `unchanged:`, or `<record>: absent: <folder>/ — <reason>`, `<record>` being `status`, `overview` or `progress`. `complete` ends with `complete`, or `absent: <records>` naming each absent one.
+- **Exit codes.** `0` written, unchanged or absent; `1` findings on stdout (below `findings after the edit, nothing written:` for a candidate finding); `2`, stdout empty, a refused input, a symlinked target, a concurrent change, or a failed read or write. In `complete` a failure after a replace names the files already replaced (`planning/g/overview.md changed during the call; already replaced: planning/g/m/status.md; rerun`); a rerun converges. `--dry-run` performs the re-reads and comparisons and skips the replaces. `--verbose` logs the root, the canonical folder, each target file, the matched line, row or insertion point, and each pass's result.
+
+**Handler:** `handlers/planning_status.py` — `PlanningStatusHandler` (`verify()`, `report()`, `record()`, `record_status()`, `record_overview()`, `complete()`)
 
 ### Pipeline Debugging
 
