@@ -65,7 +65,7 @@ pipx install -e ./projctl
 
 ## Configuration
 
-Configuration is layered by purpose. Config file resolution: `./projctl.yaml` (project-local) then `~/.config/projctl/config.yaml` (user-wide), first found wins.
+Configuration is layered by purpose. Config file resolution: `./projctl.yaml` (project-local), then — at a linked git worktree's root only — the main checkout's `projctl.yaml`, then `~/.config/projctl/config.yaml` (user-wide), first found wins.
 
 **Planning-only config.** If you only need `projctl sync`, a single field is enough — the path to your Google Drive mount:
 

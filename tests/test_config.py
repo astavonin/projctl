@@ -1,19 +1,25 @@
 """Tests for projctl.config module."""
 
+import logging
+import subprocess
 import warnings
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterator
 from unittest.mock import patch
 
 import pytest
 import yaml
 
+from projctl.cli import main
 from projctl.config import (
     PROJECT_LOCAL_CONFIG_NAMES,
     Config,
     ConfigurationError,
     config_search_paths,
+    find_config_file,
 )
+from projctl.exceptions import PlatformError
+from projctl.utils.git_helpers import NOT_A_LINKED_WORKTREE, LinkedWorktreeProbe
 
 
 class TestConfigLoading:
@@ -1057,56 +1063,415 @@ class TestGetDefaultMrReviewers:
 # TestConfigSearchPaths
 # ---------------------------------------------------------------------------
 
+_TODAYS_LABELS = [
+    "./glab_config.yaml (project-local, legacy)",
+    "./projctl.yaml (project-local, preferred)",
+    "~/.config/projctl/config.yaml (user config)",
+    "~/.config/glab_config.yaml (user config, legacy)",
+]
+_PROBE = "projctl.config.probe_linked_worktree"
+
+
+@pytest.fixture(name="worktree_root")
+def worktree_root_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A cwd holding a `.git` file, the shape a linked worktree root has."""
+    root = tmp_path / "wt"
+    root.mkdir()
+    (root / ".git").write_text("gitdir: /main/.git/worktrees/wt\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+    return root
+
+
+@pytest.fixture(name="main_root")
+def main_root_fixture(tmp_path: Path) -> Path:
+    root = tmp_path / "main"
+    root.mkdir()
+    return root
+
+
+def _linked(main_root: Path) -> LinkedWorktreeProbe:
+    return LinkedWorktreeProbe(main_root=main_root)
+
 
 class TestConfigSearchPaths:
     """Tests for the config_search_paths() module-level helper."""
 
-    def test_returns_four_entries(self) -> None:
-        """config_search_paths() returns exactly 4 (path, label) tuples."""
-        paths = config_search_paths()
-        assert len(paths) == 4
+    def test_returns_four_candidates_and_no_reason_outside_a_worktree(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
 
-    def test_all_entries_are_tuples_of_path_and_str(self) -> None:
-        """Every entry is a (Path, str) tuple."""
-        for path, label in config_search_paths():
-            assert isinstance(path, Path)
-            assert isinstance(label, str) and label
+        search = config_search_paths()
+
+        assert len(search.candidates) == 4
+        assert search.reason is None
 
     def test_first_two_entries_are_cwd_relative(self, monkeypatch, tmp_path: Path) -> None:
         """The first two entries are under the current working directory."""
         monkeypatch.chdir(tmp_path)
-        paths = config_search_paths()
-        assert paths[0][0].parent == tmp_path
-        assert paths[1][0].parent == tmp_path
+        candidates = config_search_paths().candidates
+        assert [c.path for c in candidates[:2]] == [
+            tmp_path / "glab_config.yaml",
+            tmp_path / "projctl.yaml",
+        ]
 
     def test_last_two_entries_are_home_relative(self) -> None:
-        """The last two entries are under the user home directory."""
         home = Path.home()
-        paths = config_search_paths()
-        assert str(paths[2][0]).startswith(str(home))
-        assert str(paths[3][0]).startswith(str(home))
+        candidates = config_search_paths().candidates
+        assert [c.path for c in candidates[2:]] == [
+            home / ".config" / "projctl" / "config.yaml",
+            home / ".config" / "glab_config.yaml",
+        ]
 
-    def test_legacy_name_appears_before_preferred_name(self) -> None:
-        """glab_config.yaml (legacy) appears before projctl.yaml (preferred) in order."""
-        paths = config_search_paths()
-        names = [p.name for p, _ in paths]
-        assert names.index("glab_config.yaml") < names.index("projctl.yaml")
+    def test_four_candidate_labels_and_kinds_equal_todays(self) -> None:
+        candidates = config_search_paths().candidates
+        assert [c.label for c in candidates] == _TODAYS_LABELS
+        assert [c.kind for c in candidates] == [
+            "project-local",
+            "project-local",
+            "user-wide",
+            "user-wide",
+        ]
 
-    def test_labels_are_human_readable(self) -> None:
-        """Every label contains the file name so it is self-describing."""
-        for path, label in config_search_paths():
-            assert path.name in label
 
-    def test_user_config_appears_before_legacy_user_config(self) -> None:
-        """~/.config/projctl/config.yaml appears before ~/.config/glab_config.yaml."""
-        paths = config_search_paths()
-        user_idx = next(i for i, (p, _) in enumerate(paths) if ".config/projctl" in str(p))
-        legacy_idx = next(
-            i
-            for i, (p, _) in enumerate(paths)
-            if p.name == "glab_config.yaml" and ".config" in str(p)
+class TestWorktreeLookupGate:
+    """git runs only where `<cwd>/.git` is a regular file."""
+
+    @pytest.mark.parametrize("shape", ["absent", "directory", "symlink-to-directory"])
+    def test_lookup_is_not_called_without_a_git_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+    ) -> None:
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        if shape == "directory":
+            (cwd / ".git").mkdir()
+        elif shape == "symlink-to-directory":
+            (tmp_path / "real-git").mkdir()
+            (cwd / ".git").symlink_to(tmp_path / "real-git")
+        monkeypatch.chdir(cwd)
+
+        with patch(_PROBE) as probe:
+            search = config_search_paths()
+
+        probe.assert_not_called()
+        assert len(search.candidates) == 4
+
+    def test_lookup_is_called_once_per_evaluation_with_a_git_file(
+        self, worktree_root: Path
+    ) -> None:
+        with patch(_PROBE, return_value=NOT_A_LINKED_WORKTREE) as probe:
+            config_search_paths()
+            config_search_paths()
+
+        assert probe.call_count == 2
+        assert probe.call_args.args == (worktree_root,)
+
+
+class TestWorktreeSearchResult:
+    """What each lookup outcome adds to the candidates."""
+
+    def test_linked_worktree_adds_the_main_checkout_pair_between_the_others(
+        self, worktree_root: Path, main_root: Path
+    ) -> None:
+        with patch(_PROBE, return_value=_linked(main_root)):
+            search = config_search_paths()
+
+        assert [c.path for c in search.candidates] == [
+            worktree_root / "glab_config.yaml",
+            worktree_root / "projctl.yaml",
+            main_root / "glab_config.yaml",
+            main_root / "projctl.yaml",
+            Path.home() / ".config" / "projctl" / "config.yaml",
+            Path.home() / ".config" / "glab_config.yaml",
+        ]
+        assert [c.kind for c in search.candidates] == [
+            "project-local",
+            "project-local",
+            "main-checkout",
+            "main-checkout",
+            "user-wide",
+            "user-wide",
+        ]
+        assert [c.label for c in search.candidates] == [
+            _TODAYS_LABELS[0],
+            _TODAYS_LABELS[1],
+            f"{main_root}/glab_config.yaml (main checkout, legacy)",
+            f"{main_root}/projctl.yaml (main checkout, preferred)",
+            _TODAYS_LABELS[2],
+            _TODAYS_LABELS[3],
+        ]
+        assert search.reason is None
+
+    def test_main_checkout_pair_takes_its_names_from_the_shared_constant(
+        self, worktree_root: Path, main_root: Path
+    ) -> None:
+        with patch(_PROBE, return_value=_linked(main_root)):
+            candidates = config_search_paths().candidates
+
+        assert tuple(c.path.name for c in candidates[2:4]) == PROJECT_LOCAL_CONFIG_NAMES
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            NOT_A_LINKED_WORKTREE,
+            PlatformError("Not in a git repository. Config search requires git."),
+            OSError("permission denied"),
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ],
+        ids=["not-linked", "platform-error", "os-error", "unicode-decode-error"],
+    )
+    def test_no_main_checkout_gives_four_candidates_and_no_reason(
+        self, worktree_root: Path, outcome: object
+    ) -> None:
+        kwargs = (
+            {"side_effect": outcome}
+            if isinstance(outcome, Exception)
+            else {"return_value": outcome}
         )
-        assert user_idx < legacy_idx
+        with patch(_PROBE, **kwargs):
+            search = config_search_paths()
+
+        assert [c.label for c in search.candidates] == _TODAYS_LABELS
+        assert search.reason is None
+
+    def test_os_error_from_the_gate_gives_four_candidates(self, worktree_root: Path) -> None:
+        with patch.object(Path, "is_file", side_effect=OSError("stat failed")):
+            search = config_search_paths()
+
+        assert [c.label for c in search.candidates] == _TODAYS_LABELS
+        assert search.reason is None
+
+    def test_underivable_main_checkout_gives_four_candidates_and_its_reason(
+        self, worktree_root: Path
+    ) -> None:
+        reason = "Config search: cannot derive a main checkout from git-common-dir '/x/sep.git'."
+        with patch(_PROBE, return_value=LinkedWorktreeProbe(reason=reason)):
+            search = config_search_paths()
+
+        assert [c.label for c in search.candidates] == _TODAYS_LABELS
+        assert search.reason == reason
+
+
+@pytest.mark.usefixtures("real_worktree_lookup")
+class TestMalformedRevParseOutput:
+    """Any malformed `git rev-parse` answer leaves today's four candidates."""
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            "/m/.git/worktrees/wt\n/m/.git\n/wt\nextra\n",
+            "\n/m/.git\n/wt\n",
+            "/m/.git/worktrees/wt\n\n/wt\n",
+            "/m/.git/worktrees/wt\n/m/.git\n\n",
+        ],
+        ids=["fourth-line", "empty-git-dir", "empty-common-dir", "empty-toplevel"],
+    )
+    def test_gives_four_candidates_and_no_reason(self, worktree_root: Path, stdout: str) -> None:
+        completed = subprocess.CompletedProcess(["git"], 0, stdout, "")
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed):
+            search = config_search_paths()
+
+        assert [c.label for c in search.candidates] == _TODAYS_LABELS
+        assert search.reason is None
+
+    def test_a_fourth_line_logs_a_warning_naming_the_error(
+        self, worktree_root: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        completed = subprocess.CompletedProcess(
+            ["git"], 0, "/m/.git/worktrees/wt\n/m/.git\n/wt\nx\n", ""
+        )
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed):
+            with caplog.at_level(logging.WARNING, logger="projctl.config"):
+                search = config_search_paths()
+
+        assert [c.label for c in search.candidates] == _TODAYS_LABELS
+        assert search.reason is None
+        assert any(
+            r.levelno == logging.WARNING
+            and str(worktree_root) in r.getMessage()
+            and "returned 4 value(s), expected 3" in r.getMessage()
+            for r in caplog.records
+        )
+
+
+class TestSelectionByKind:
+    """The opt-out rule passes over project files by kind, never a user-wide one."""
+
+    @pytest.fixture(autouse=True)
+    def _linked_to_main(self, worktree_root: Path, main_root: Path) -> Iterator[None]:
+        with patch(_PROBE, return_value=_linked(main_root)):
+            yield
+
+    @staticmethod
+    def _user_config(text: str) -> Path:
+        path = Path.home() / ".config" / "projctl" / "config.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_main_checkout_file_holding_only_is_public_passes_to_the_user_config(
+        self, main_root: Path
+    ) -> None:
+        (main_root / "projctl.yaml").write_text("is_public: false\n", encoding="utf-8")
+        user = self._user_config("platform: gitlab\n")
+
+        assert find_config_file(config_search_paths()) == user
+
+    def test_project_local_file_holding_only_is_public_passes_on(self, worktree_root: Path) -> None:
+        (worktree_root / "projctl.yaml").write_text("is_public: false\n", encoding="utf-8")
+        user = self._user_config("platform: gitlab\n")
+
+        assert find_config_file(config_search_paths()) == user
+
+    def test_user_wide_file_holding_only_is_public_is_still_selected(self) -> None:
+        user = self._user_config("is_public: false\n")
+
+        assert find_config_file(config_search_paths()) == user
+
+    def test_opt_out_worktree_glab_config_passes_to_the_main_checkout_projctl_yaml(
+        self, worktree_root: Path, main_root: Path
+    ) -> None:
+        (worktree_root / "glab_config.yaml").write_text("is_public: false\n", encoding="utf-8")
+        main_config = main_root / "projctl.yaml"
+        main_config.write_text("platform: github\n", encoding="utf-8")
+
+        assert find_config_file(config_search_paths()) == main_config
+
+    def test_called_with_no_search_it_evaluates_one_itself(self, main_root: Path) -> None:
+        main_config = main_root / "projctl.yaml"
+        main_config.write_text("platform: github\n", encoding="utf-8")
+
+        assert find_config_file() == main_config
+
+
+class TestOneEvaluationPerSite:
+    """Each reader evaluates the search once, so a worktree root costs one git call per site."""
+
+    def test_building_the_epilog_calls_the_lookup_once(self, worktree_root: Path) -> None:
+        with patch(_PROBE, return_value=NOT_A_LINKED_WORKTREE) as probe:
+            with pytest.raises(SystemExit), patch("sys.stdout"):
+                main(["--help"])
+
+        assert probe.call_count == 1
+
+    def test_a_failing_config_calls_the_lookup_once(self, worktree_root: Path) -> None:
+        with patch(_PROBE, return_value=NOT_A_LINKED_WORKTREE) as probe:
+            with pytest.raises(FileNotFoundError):
+                Config()
+
+        assert probe.call_count == 1
+
+
+class TestNoConfigErrorText:
+    """The no-config error lists every candidate, then the reason line when set."""
+
+    def test_six_candidates_are_listed_in_search_order(
+        self, worktree_root: Path, main_root: Path
+    ) -> None:
+        with patch(_PROBE, return_value=_linked(main_root)):
+            with pytest.raises(FileNotFoundError) as excinfo:
+                Config()
+
+        home = Path.home()
+        assert str(excinfo.value) == (
+            "No config file found. Searched:\n"
+            f"  - {worktree_root / 'glab_config.yaml'}\n"
+            f"  - {worktree_root / 'projctl.yaml'}\n"
+            f"  - {main_root / 'glab_config.yaml'}\n"
+            f"  - {main_root / 'projctl.yaml'}\n"
+            f"  - {home / '.config' / 'projctl' / 'config.yaml'}\n"
+            f"  - {home / '.config' / 'glab_config.yaml'}"
+        )
+
+    def test_reason_line_comes_last_and_is_not_a_list_item(self, worktree_root: Path) -> None:
+        reason = "Config search: cannot derive a main checkout from git-common-dir '/x/sep.git'."
+        with patch(_PROBE, return_value=LinkedWorktreeProbe(reason=reason)):
+            with pytest.raises(FileNotFoundError) as excinfo:
+                Config()
+
+        lines = str(excinfo.value).split("\n")
+        assert len(lines) == 6
+        assert lines[-1] == f"Main checkout not searched: {reason}"
+        assert all(line.startswith("  - ") for line in lines[1:5])
+
+    def test_outside_a_worktree_the_message_equals_todays_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        home = Path.home()
+
+        with pytest.raises(FileNotFoundError) as excinfo:
+            Config()
+
+        assert str(excinfo.value) == (
+            "No config file found. Searched:\n"
+            f"  - {tmp_path / 'glab_config.yaml'}\n"
+            f"  - {tmp_path / 'projctl.yaml'}\n"
+            f"  - {home / '.config' / 'projctl' / 'config.yaml'}\n"
+            f"  - {home / '.config' / 'glab_config.yaml'}"
+        )
+
+
+class TestWorktreeLookupLog:
+    """`--verbose` shows what the lookup found or why it was skipped; a failed probe warns."""
+
+    def test_config_logs_the_lookup_outcome(
+        self, worktree_root: Path, main_root: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        (main_root / "projctl.yaml").write_text("platform: github\n", encoding="utf-8")
+        with patch(_PROBE, return_value=_linked(main_root)):
+            with caplog.at_level(logging.DEBUG, logger="projctl.config"):
+                Config()
+
+        assert any(
+            r.levelno == logging.DEBUG
+            and "worktree lookup" in r.getMessage()
+            and f"main_root={main_root!r}" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_search_warns_on_a_swallowed_lookup_exception(
+        self, worktree_root: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        error = PlatformError("Not in a git repository. Config search requires git.")
+        with patch(_PROBE, side_effect=error):
+            with caplog.at_level(logging.DEBUG, logger="projctl.config"):
+                config_search_paths()
+
+        assert any(
+            r.levelno == logging.WARNING and str(error) in r.getMessage() for r in caplog.records
+        )
+
+    def test_config_logs_a_swallowed_lookup_exception_only_at_debug(
+        self, worktree_root: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        error = PlatformError("Not in a git repository. Config search requires git.")
+        with patch(_PROBE, side_effect=error):
+            with caplog.at_level(logging.DEBUG, logger="projctl.config"):
+                with pytest.raises(FileNotFoundError):
+                    Config()
+
+        assert any(
+            r.levelno == logging.DEBUG and str(error) in r.getMessage() for r in caplog.records
+        )
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+
+    def test_config_logs_that_no_git_file_was_found(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        with caplog.at_level(logging.DEBUG, logger="projctl.config"):
+            with pytest.raises(FileNotFoundError):
+                Config()
+
+        assert any(
+            r.levelno == logging.DEBUG
+            and str(tmp_path) in r.getMessage()
+            and "no .git file" in r.getMessage()
+            for r in caplog.records
+        )
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
 
 class TestProjectLocalConfigNames:
@@ -1118,9 +1483,8 @@ class TestProjectLocalConfigNames:
         assert PROJECT_LOCAL_CONFIG_NAMES == ("glab_config.yaml", "projctl.yaml")
 
     def test_config_search_paths_first_two_entries_use_the_same_constant(self) -> None:
-        paths = config_search_paths()
-        assert paths[0][0].name == PROJECT_LOCAL_CONFIG_NAMES[0]
-        assert paths[1][0].name == PROJECT_LOCAL_CONFIG_NAMES[1]
+        candidates = config_search_paths().candidates
+        assert tuple(c.path.name for c in candidates[:2]) == PROJECT_LOCAL_CONFIG_NAMES
 
 
 class TestSearchConfigAccessor:

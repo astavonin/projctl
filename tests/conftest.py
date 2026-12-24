@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from projctl.config import Config, GuardState
+from projctl.utils.git_helpers import NOT_A_LINKED_WORKTREE, probe_linked_worktree
 from tests.guard_harness import Sandbox
 
 
@@ -65,6 +66,21 @@ def _guard_state_without_git(monkeypatch):
         "projctl.utils.outbound_guard.resolve_guard_state",
         lambda: GuardState(True, None, "test"),
     )
+
+
+@pytest.fixture(autouse=True)
+def _worktree_lookup_stubbed(monkeypatch):
+    """Stub the worktree lookup, whose git call would eat a test's patched `subprocess.run`."""
+    monkeypatch.setattr(
+        "projctl.config.probe_linked_worktree",
+        lambda *_args, **_kwargs: NOT_A_LINKED_WORKTREE,
+    )
+
+
+@pytest.fixture
+def real_worktree_lookup(_worktree_lookup_stubbed, monkeypatch):
+    """Restore the real worktree lookup for a test that exercises it."""
+    monkeypatch.setattr("projctl.config.probe_linked_worktree", probe_linked_worktree)
 
 
 @pytest.fixture

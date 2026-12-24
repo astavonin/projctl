@@ -9,12 +9,16 @@ import pytest
 
 from projctl.exceptions import PlatformError
 from projctl.utils.git_helpers import (
+    NOT_A_LINKED_WORKTREE,
+    REV_PARSE_TIMEOUT_SECONDS,
+    LinkedWorktreeProbe,
     base_url_from_remote,
     repo_path_from_remote,
     extract_host_from_url,
     get_current_repo_path,
     get_repo_root,
     parse_mr_url,
+    probe_linked_worktree,
 )
 
 
@@ -232,6 +236,14 @@ class TestGetRepoRoot:
         with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed):
             assert get_repo_root() == Path("/repo/root")
 
+    def test_waits_for_git_without_a_deadline(self) -> None:
+        """Guard hooks and sync on a slow filesystem must not fail on a timeout."""
+        completed = subprocess.CompletedProcess(["git"], 0, "/r/.git\n/r/.git\n/r\n", "")
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed) as run:
+            get_repo_root()
+
+        assert run.call_args.kwargs.get("timeout") is None
+
     def test_separate_git_dir_main_checkout_returns_toplevel_even_when_required(self) -> None:
         """A `--separate-git-dir` *main* checkout: --git-dir equals
         --git-common-dir and neither is named '.git'. The equality branch
@@ -392,3 +404,91 @@ class TestPureRemoteParsing:
     )
     def test_repo_path_from_each_recognised_form(self, remote: str, expected: str) -> None:
         assert repo_path_from_remote(remote) == expected
+
+
+class TestProbeLinkedWorktree:
+    """The linked-worktree lookup the config search uses, from canned `git rev-parse` output."""
+
+    @staticmethod
+    def _probe(stdout: str, returncode: int = 0) -> LinkedWorktreeProbe:
+        completed = subprocess.CompletedProcess(["git"], returncode, stdout, "")
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed):
+            return probe_linked_worktree(Path("/cwd"), context="Config search")
+
+    def test_equal_git_dir_and_common_dir_is_not_a_linked_worktree(self) -> None:
+        probe = self._probe("/repo/.git\n/repo/.git\n/repo\n")
+
+        assert probe == NOT_A_LINKED_WORKTREE
+        assert probe.main_root is None and probe.reason is None
+
+    def test_common_dir_named_dot_git_gives_its_parent_as_the_main_root(self) -> None:
+        probe = self._probe("/main/.git/worktrees/wt\n/main/.git\n/main/.claude/worktrees/wt\n")
+
+        assert probe == LinkedWorktreeProbe(main_root=Path("/main"))
+
+    def test_other_common_dir_gives_the_reason_get_repo_root_raises(self) -> None:
+        stdout = "/elsewhere/sep.git/worktrees/wt\n/elsewhere/sep.git\n/work/tree\n"
+        completed = subprocess.CompletedProcess(["git"], 0, stdout, "")
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed):
+            probe = probe_linked_worktree(Path("/cwd"), context="Config search")
+            with pytest.raises(PlatformError) as raised:
+                get_repo_root(context="Config search", require_main_checkout=True)
+
+        assert probe.main_root is None
+        assert probe.reason == str(raised.value)
+        assert probe.reason == (
+            "Config search: cannot derive a main checkout from git-common-dir "
+            "'/elsewhere/sep.git'."
+        )
+
+    def test_runs_the_call_in_the_given_directory(self, tmp_path: Path) -> None:
+        completed = subprocess.CompletedProcess(["git"], 0, "/r/.git\n/r/.git\n/r\n", "")
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed) as run:
+            probe_linked_worktree(tmp_path, context="Config search")
+
+        assert run.call_args.kwargs["cwd"] == tmp_path
+        assert run.call_args.args[0][:3] == ["git", "rev-parse", "--path-format=absolute"]
+
+    def test_exit_128_raises_platform_error(self) -> None:
+        with pytest.raises(PlatformError, match=r"^Not in a git repository\. Config search"):
+            self._probe("", returncode=128)
+
+    def test_missing_git_raises_platform_error(self) -> None:
+        with patch(
+            "projctl.utils.git_helpers.subprocess.run", side_effect=FileNotFoundError("git")
+        ):
+            with pytest.raises(
+                PlatformError, match="git executable not found on PATH — Config search"
+            ):
+                probe_linked_worktree(Path("/cwd"), context="Config search")
+
+    def test_two_line_output_raises_platform_error(self) -> None:
+        with pytest.raises(PlatformError, match=r"returned 2 value\(s\), expected 3"):
+            self._probe("/r/.git\n/r/.git\n")
+
+    def test_the_call_carries_the_module_timeout(self) -> None:
+        completed = subprocess.CompletedProcess(["git"], 0, "/r/.git\n/r/.git\n/r\n", "")
+        with patch("projctl.utils.git_helpers.subprocess.run", return_value=completed) as run:
+            probe_linked_worktree(Path("/cwd"), context="Config search")
+
+        assert run.call_args.kwargs["timeout"] == REV_PARSE_TIMEOUT_SECONDS
+
+    def test_a_timed_out_call_raises_platform_error(self) -> None:
+        expired = subprocess.TimeoutExpired(["git"], REV_PARSE_TIMEOUT_SECONDS)
+        with patch("projctl.utils.git_helpers.subprocess.run", side_effect=expired):
+            with pytest.raises(PlatformError, match="did not answer within .* Config search"):
+                probe_linked_worktree(Path("/cwd"), context="Config search")
+
+    @pytest.mark.parametrize(
+        ("stdout", "message"),
+        [
+            ("/r/.git\n/r/.git\n/r\nextra\n", r"returned 4 value\(s\), expected 3"),
+            ("\n/r/.git\n/r\n", r"--git-dir' returned no path"),
+            ("/r/.git\n\n/r\n", r"--git-common-dir' returned no path"),
+            ("/r/.git\n/r/.git\n\n", r"--show-toplevel' returned no path"),
+        ],
+        ids=["fourth-line", "empty-git-dir", "empty-common-dir", "empty-toplevel"],
+    )
+    def test_malformed_output_raises_platform_error(self, stdout: str, message: str) -> None:
+        with pytest.raises(PlatformError, match=message):
+            self._probe(stdout)

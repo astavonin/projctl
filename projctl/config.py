@@ -5,7 +5,7 @@ import logging
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 try:
     import yaml
@@ -14,37 +14,111 @@ except ImportError as exc:
 
 from .exceptions import PlatformError
 from .utils.config_migration import transform_issue_template
-from .utils.git_helpers import get_current_repo_path, get_repo_root
+from .utils.git_helpers import (
+    NOT_A_LINKED_WORKTREE,
+    LinkedWorktreeProbe,
+    get_current_repo_path,
+    get_repo_root,
+    probe_linked_worktree,
+)
 
 _LEGACY_CONFIG_NAMES: frozenset[str] = frozenset({"glab_config.yaml"})
 
 # The two project-local config filenames, in search priority order. A single
-# constant shared by config_search_paths() (cwd-anchored search) and by
+# constant shared by config_search_paths() (the cwd and main checkout pairs) and by
 # projctl/handlers/docs_search.py (per-project-root probe for `search docs
 # --related`) so the two call sites cannot silently disagree about order.
 PROJECT_LOCAL_CONFIG_NAMES: tuple[str, str] = ("glab_config.yaml", "projctl.yaml")
 
 
-def config_search_paths() -> list[tuple[Path, str]]:
-    """Return the default config search paths with human-readable labels.
+CandidateKind = Literal["project-local", "main-checkout", "user-wide"]
 
-    Returns:
-        List of (path, label) pairs in priority order (first found wins).
-        Does not include the --config explicit-path option.
-    """
+# The kinds whose file holding only `is_public` must not shadow the candidates after it.
+_OPT_OUT_KINDS: frozenset[str] = frozenset({"project-local", "main-checkout"})
+
+
+@dataclass(frozen=True)
+class ConfigCandidate:
+    """One location the config search probes."""
+
+    path: Path
+    label: str
+    kind: CandidateKind
+
+
+@dataclass(frozen=True)
+class ConfigSearch:
+    """One evaluation of the search order; `reason` says why a main checkout went unsearched."""
+
+    candidates: tuple[ConfigCandidate, ...]
+    reason: Optional[str] = None
+
+
+def _lookup_main_checkout(cwd: Path, failure_level: int) -> LinkedWorktreeProbe:
+    """Best-effort worktree lookup: any failure means today's four candidates."""
+    try:
+        # git runs only where a .git file marks a linked worktree, submodule or separate git dir.
+        if not (cwd / ".git").is_file():
+            logger.debug("Config search: no .git file in %s; worktree lookup skipped", cwd)
+            return NOT_A_LINKED_WORKTREE
+        probe = probe_linked_worktree(cwd, context="Config search")
+    except (PlatformError, OSError, UnicodeDecodeError) as err:
+        logger.log(
+            failure_level,
+            "Config search: worktree lookup from %s failed (%s); main checkout not searched",
+            cwd,
+            err,
+        )
+        return NOT_A_LINKED_WORKTREE
+    logger.debug("Config search: worktree lookup from %s: %s", cwd, probe)
+    return probe
+
+
+def _project_pair(
+    root: Path, kind: CandidateKind, label_root: str, label_kind: str
+) -> list[ConfigCandidate]:
     legacy_name, preferred_name = PROJECT_LOCAL_CONFIG_NAMES
     return [
-        (Path.cwd() / legacy_name, f"./{legacy_name} (project-local, legacy)"),
-        (Path.cwd() / preferred_name, f"./{preferred_name} (project-local, preferred)"),
-        (
-            Path.home() / ".config" / "projctl" / "config.yaml",
-            "~/.config/projctl/config.yaml (user config)",
+        ConfigCandidate(
+            root / legacy_name, f"{label_root}{legacy_name} ({label_kind}, legacy)", kind
         ),
-        (
-            Path.home() / ".config" / "glab_config.yaml",
-            "~/.config/glab_config.yaml (user config, legacy)",
+        ConfigCandidate(
+            root / preferred_name, f"{label_root}{preferred_name} ({label_kind}, preferred)", kind
         ),
     ]
+
+
+def config_search_paths(failure_level: int = logging.WARNING) -> ConfigSearch:
+    """The cwd, main checkout (linked worktree root only), then user-wide pairs; no --config."""
+    cwd = Path.cwd()
+    probe = _lookup_main_checkout(cwd, failure_level)
+    candidates = _project_pair(cwd, "project-local", "./", "project-local")
+    if probe.main_root is not None:
+        candidates += _project_pair(
+            probe.main_root, "main-checkout", f"{probe.main_root}/", "main checkout"
+        )
+    candidates += [
+        ConfigCandidate(
+            Path.home() / ".config" / "projctl" / "config.yaml",
+            "~/.config/projctl/config.yaml (user config)",
+            "user-wide",
+        ),
+        ConfigCandidate(
+            Path.home() / ".config" / "glab_config.yaml",
+            "~/.config/glab_config.yaml (user config, legacy)",
+            "user-wide",
+        ),
+    ]
+    return ConfigSearch(tuple(candidates), probe.reason)
+
+
+def _no_config_found_message(search: ConfigSearch) -> str:
+    """The error text listing every candidate searched, then the reason line when set."""
+    lines = ["No config file found. Searched:"]
+    lines += [f"  - {candidate.path}" for candidate in search.candidates]
+    if search.reason is not None:
+        lines.append(f"Main checkout not searched: {search.reason}")
+    return "\n".join(lines)
 
 
 def probe_project_config(root: Path) -> Optional[Path]:
@@ -66,15 +140,15 @@ def _holds_only_guard_keys(path: Path) -> bool:
     return isinstance(data, dict) and set(data) == {"is_public"}
 
 
-def find_config_file() -> Optional[Path]:
+def find_config_file(search: Optional[ConfigSearch] = None) -> Optional[Path]:
     """The config the search order selects, passing over a project file that only opts out."""
-    for position, (candidate, _) in enumerate(config_search_paths()):
-        if not candidate.exists():
+    evaluated = search if search is not None else config_search_paths()
+    for candidate in evaluated.candidates:
+        if not candidate.path.exists():
             continue
-        is_project_local = position < len(PROJECT_LOCAL_CONFIG_NAMES)
-        if is_project_local and _holds_only_guard_keys(candidate):
+        if candidate.kind in _OPT_OUT_KINDS and _holds_only_guard_keys(candidate.path):
             continue
-        return candidate
+        return candidate.path
     return None
 
 
@@ -179,8 +253,9 @@ class Config:
                 )
             return self._load_config_file(config_path)
 
-        # Search order for backward compatibility
-        found = find_config_file()
+        # cli.main() already warned of a lookup failure from its own evaluation.
+        search = config_search_paths(failure_level=logging.DEBUG)
+        found = find_config_file(search)
         if found is not None:
             if found.name in _LEGACY_CONFIG_NAMES:
                 warnings.warn(
@@ -191,11 +266,7 @@ class Config:
                 )
             return self._load_config_file(found)
 
-        # No config found
-        raise FileNotFoundError(
-            "No config file found. Searched:\n"
-            + "\n".join(f"  - {p}" for p, _ in config_search_paths())
-        )
+        raise FileNotFoundError(_no_config_found_message(search))
 
     def _load_config_file(self, config_path: Path) -> Dict[str, Any]:
         """Load configuration from a file.

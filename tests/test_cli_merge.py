@@ -1,5 +1,6 @@
 """Tests for the CLI-level 'merge' command (projctl.cli.cmd_merge_dispatch)."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -48,6 +49,23 @@ class TestPlatformGate:
             with patch(_PATCH_HANDLER) as handler_cls:
                 assert cmd_merge_dispatch(_args()) == 1
                 handler_cls.assert_not_called()
+
+
+class TestMissingConfig:
+    """A missing config is reported as the logged error text, not a traceback."""
+
+    def test_no_config_error_is_logged_and_exits_one(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        message = "No config file found. Searched:\n  - /wt/projctl.yaml"
+        with patch(_PATCH_CONFIG, side_effect=FileNotFoundError(message)):
+            with patch("projctl.cli.cmd_merge") as merge:
+                with caplog.at_level(logging.ERROR, logger="projctl.cli"):
+                    rc = cmd_merge_dispatch(_args())
+
+        assert rc == 1
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [(logging.ERROR, message)]
+        merge.assert_not_called()
 
 
 class TestRouting:

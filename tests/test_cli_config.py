@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from projctl.cli import cmd_config, main
+from projctl.utils.git_helpers import LinkedWorktreeProbe
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -138,3 +139,47 @@ class TestHelpConfigResolution:
         assert "projctl.yaml" in out
         assert ".config/projctl/config.yaml" in out
         assert "user config, legacy" in out
+
+    def test_six_candidate_epilog_marks_the_main_checkout_file_active(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """From a linked worktree root, rows run 2 to 7 and a user-wide file is shadowed."""
+        worktree, main_root = tmp_path / "wt", tmp_path / "main"
+        worktree.mkdir()
+        main_root.mkdir()
+        (worktree / ".git").write_text("gitdir: x\n", encoding="utf-8")
+        main_config = _write_config(main_root)
+        user = Path.home() / ".config" / "projctl" / "config.yaml"
+        user.parent.mkdir(parents=True)
+        user.write_text("platform: gitlab\n", encoding="utf-8")
+        monkeypatch.chdir(worktree)
+
+        probe = LinkedWorktreeProbe(main_root=main_root)
+        with patch("projctl.config.probe_linked_worktree", return_value=probe):
+            out = self._capture_help()
+
+        assert (
+            "  1. --config <path>  (explicit override)\n"
+            "  2. ./glab_config.yaml (project-local, legacy)  not found\n"
+            "  3. ./projctl.yaml (project-local, preferred)  not found\n"
+            f"  4. {main_root}/glab_config.yaml (main checkout, legacy)  not found\n"
+            f"  5. {main_root}/projctl.yaml (main checkout, preferred)  ← active\n"
+            "  6. ~/.config/projctl/config.yaml (user config)  (found, not used)\n"
+            "  7. ~/.config/glab_config.yaml (user config, legacy)  not found\n"
+            f"  Active: {main_config.resolve()}\n"
+        ) in out
+
+    def test_four_candidate_epilog_equals_todays_text(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        cfg = _write_config(tmp_path)
+
+        out = self._capture_help()
+
+        assert (
+            "  1. --config <path>  (explicit override)\n"
+            "  2. ./glab_config.yaml (project-local, legacy)  not found\n"
+            "  3. ./projctl.yaml (project-local, preferred)  ← active\n"
+            "  4. ~/.config/projctl/config.yaml (user config)  not found\n"
+            "  5. ~/.config/glab_config.yaml (user config, legacy)  not found\n"
+            f"  Active: {cfg.resolve()}\n"
+        ) in out

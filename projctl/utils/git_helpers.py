@@ -2,6 +2,7 @@
 
 import logging
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 import urllib.parse
 from typing import Optional, Tuple
@@ -9,6 +10,9 @@ from typing import Optional, Tuple
 from ..exceptions import PlatformError
 
 logger = logging.getLogger(__name__)
+
+# The config search runs this before argument parsing, so a stalled git must not block `--help`.
+REV_PARSE_TIMEOUT_SECONDS = 5.0
 
 
 def extract_path_from_url(url: str) -> str:
@@ -261,6 +265,96 @@ def get_gitlab_base_url() -> str:
     return base_url_from_remote(result.stdout.strip())
 
 
+@dataclass(frozen=True)
+class _RepoDirs:
+    """The three values of one `git rev-parse` call, plus the main checkout they imply."""
+
+    git_dir: str
+    git_common_dir: str
+    toplevel: str
+
+    @property
+    def is_linked_worktree(self) -> bool:
+        return self.git_dir != self.git_common_dir
+
+    @property
+    def main_checkout(self) -> Optional[Path]:
+        """The common dir's parent where that dir is named `.git`; None where no root is derivable."""
+        common_dir_path = Path(self.git_common_dir)
+        return common_dir_path.parent if common_dir_path.name == ".git" else None
+
+
+def _no_main_checkout_message(context: str, git_common_dir: str) -> str:
+    return f"{context}: cannot derive a main checkout from git-common-dir {git_common_dir!r}."
+
+
+def _rev_parse_repo_dirs(
+    cwd: Optional[Path], context: str, timeout: Optional[float] = None
+) -> _RepoDirs:
+    """The shared `git rev-parse` call; PlatformError on any failure, a timeout or a bad value."""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--show-toplevel",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=cwd,
+            timeout=timeout,
+        )
+    except FileNotFoundError as err:
+        raise PlatformError(f"git executable not found on PATH — {context} requires git.") from err
+    except subprocess.TimeoutExpired as err:
+        raise PlatformError(
+            f"'git rev-parse' did not answer within {err.timeout:g}s — " f"{context} requires git."
+        ) from err
+    if result.returncode != 0:
+        raise PlatformError(f"Not in a git repository. {context} requires git.")
+
+    # splitlines() keeps an empty --show-toplevel line as a value; strip() would drop it.
+    values = result.stdout.splitlines()
+    if len(values) != 3:
+        raise PlatformError(
+            f"'git rev-parse' returned {len(values)} value(s), expected 3 "
+            "(--git-dir, --git-common-dir, --show-toplevel)."
+        )
+    dirs = _RepoDirs(values[0], values[1], values[2])
+    if not dirs.toplevel:
+        raise PlatformError("'git rev-parse --show-toplevel' returned no path")
+    for flag, value in (("--git-dir", dirs.git_dir), ("--git-common-dir", dirs.git_common_dir)):
+        if not value:
+            raise PlatformError(f"'git rev-parse {flag}' returned no path")
+    return dirs
+
+
+@dataclass(frozen=True)
+class LinkedWorktreeProbe:
+    """Not a linked worktree: neither field set; else `main_root`, or `reason` if underivable."""
+
+    main_root: Optional[Path] = None
+    reason: Optional[str] = None
+
+
+NOT_A_LINKED_WORKTREE = LinkedWorktreeProbe()
+
+
+def probe_linked_worktree(cwd: Path, *, context: str) -> LinkedWorktreeProbe:
+    """Where linked worktree `cwd`'s main checkout is; PlatformError if git fails or times out."""
+    dirs = _rev_parse_repo_dirs(cwd, context, timeout=REV_PARSE_TIMEOUT_SECONDS)
+    if not dirs.is_linked_worktree:
+        return NOT_A_LINKED_WORKTREE
+    main_root = dirs.main_checkout
+    if main_root is not None:
+        return LinkedWorktreeProbe(main_root=main_root)
+    return LinkedWorktreeProbe(reason=_no_main_checkout_message(context, dirs.git_common_dir))
+
+
 def get_repo_root(
     cwd: Optional[Path] = None,
     *,
@@ -301,58 +395,24 @@ def get_repo_root(
             came back empty, or (require_main_checkout) the common dir is not
             a `.git` directory so no main checkout can be derived from it.
     """
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-dir",
-                "--git-common-dir",
-                "--show-toplevel",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=cwd,
-        )
-    except FileNotFoundError as err:
-        raise PlatformError(f"git executable not found on PATH — {context} requires git.") from err
-    if result.returncode != 0:
-        raise PlatformError(f"Not in a git repository. {context} requires git.")
-
-    # splitlines() rather than strip().split("\n") — a genuinely empty
-    # --show-toplevel line (the "no path" case below) must still count as
-    # one returned value, not vanish along with a stripped trailing newline.
-    values = result.stdout.splitlines()
-    if len(values) < 3:
-        raise PlatformError(
-            f"'git rev-parse' returned {len(values)} value(s), expected 3 "
-            "(--git-dir, --git-common-dir, --show-toplevel)."
-        )
-    git_dir, git_common_dir, toplevel = values[0], values[1], values[2]
-    if not toplevel:
-        raise PlatformError("'git rev-parse --show-toplevel' returned no path")
-
-    if git_dir == git_common_dir:
+    dirs = _rev_parse_repo_dirs(cwd, context)
+    if not dirs.is_linked_worktree:
         # Main checkout, or a bare repository — both report the two equal.
-        return Path(toplevel)
+        return Path(dirs.toplevel)
 
-    common_dir_path = Path(git_common_dir)
-    if common_dir_path.name == ".git":
-        return common_dir_path.parent
+    main_root = dirs.main_checkout
+    if main_root is not None:
+        return main_root
 
     if require_main_checkout:
-        raise PlatformError(
-            f"{context}: cannot derive a main checkout from git-common-dir " f"{git_common_dir!r}."
-        )
+        raise PlatformError(_no_main_checkout_message(context, dirs.git_common_dir))
     logger.debug(
         "get_repo_root: git-common-dir %s is not a .git directory — "
         "falling back to --show-toplevel %s",
-        git_common_dir,
-        toplevel,
+        dirs.git_common_dir,
+        dirs.toplevel,
     )
-    return Path(toplevel)
+    return Path(dirs.toplevel)
 
 
 def get_current_branch() -> str:

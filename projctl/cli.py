@@ -1752,7 +1752,11 @@ def cmd_merge_dispatch(args) -> int:
         Exit code (0 for success, 1 for error).
     """
     config_path = Path(args.config) if args.config else None
-    config = Config(config_path)
+    try:
+        config = Config(config_path)
+    except FileNotFoundError as err:
+        logger.error(str(err))
+        return 1
 
     if config.platform != "gitlab":
         logger.error("Error: 'merge' command is only supported for GitLab")
@@ -2639,17 +2643,22 @@ def main(argv: list[str] | None = None) -> int:
     """
     claude_md_path = (Path(__file__).parent / "CLAUDE.md").resolve()
 
+    # Configured before the search so a lookup-failure warning carries the same format.
+    root_logger_was_unconfigured = not logging.getLogger().handlers
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+
     _search_summary_lines = ["  1. --config <path>  (explicit override)"]
-    _found_config = find_config_file()
+    _search = config_search_paths()
+    _found_config = find_config_file(_search)
     _active_config_path = _found_config.resolve() if _found_config else None
-    for _i, (_path, _label) in enumerate(config_search_paths(), 2):
-        if _path == _found_config:
+    for _i, _candidate in enumerate(_search.candidates, 2):
+        if _candidate.path == _found_config:
             _status = "← active"
-        elif _path.exists():
+        elif _candidate.path.exists():
             _status = "(found, not used)"
         else:
             _status = "not found"
-        _search_summary_lines.append(f"  {_i}. {_label}  {_status}")
+        _search_summary_lines.append(f"  {_i}. {_candidate.label}  {_status}")
     _search_summary = "\n".join(_search_summary_lines)
     _active_line = (
         f"  Active: {_active_config_path}"
@@ -2713,12 +2722,10 @@ Documentation:
 
     args = parser.parse_args(argv)
 
-    if args.verbose:
-        # Configure root logger so handler-level loggers (e.g. projctl.handlers.sync)
+    if args.verbose and root_logger_was_unconfigured:
+        # The root level, so handler-level loggers (e.g. projctl.handlers.sync)
         # also surface debug/info output under --verbose, not just this module's logger.
-        logging.basicConfig(level=logging.DEBUG, format="%(levelname)s: %(message)s")
-    else:
-        logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+        logging.getLogger().setLevel(logging.DEBUG)
 
     if not args.command:
         parser.print_help()

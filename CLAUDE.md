@@ -65,10 +65,16 @@ Search order (first found wins):
 1. `--config` flag (explicit path)
 2. `./glab_config.yaml` (project-local, legacy)
 3. `./projctl.yaml` (project-local, preferred)
-4. `~/.config/projctl/config.yaml` (user-wide)
-5. `~/.config/glab_config.yaml` (legacy)
+4. `<main checkout>/glab_config.yaml` (main checkout, legacy) — only at a linked worktree's root
+5. `<main checkout>/projctl.yaml` (main checkout, preferred) — only at a linked worktree's root
+6. `~/.config/projctl/config.yaml` (user-wide)
+7. `~/.config/glab_config.yaml` (legacy)
 
-A project-local file whose only top-level key is `is_public` does not replace the user-wide config: the search falls through it to the next candidate. An explicit `--config` path is loaded as given.
+Steps 4 and 5 join the search only when the working directory holds a `.git` file and `git rev-parse` reports a `--git-dir` different from its `--git-common-dir` — the root of any linked worktree, `claude -w`'s `<main>/.claude/worktrees/<name>` included. The main checkout is that common directory's parent. A worktree subdirectory, the main checkout and its subdirectories, a `--separate-git-dir` main checkout and a submodule checkout keep the four other candidates, and a failed lookup (git missing, a moved main checkout) leaves them too.
+
+A project-local or main checkout file whose only top-level key is `is_public` does not replace the user-wide config: the search falls through it to the next candidate. An explicit `--config` path is loaded as given.
+
+Where a linked worktree's main checkout cannot be derived — its common directory is not named `.git`, as in a worktree of a `--separate-git-dir` or bare repository — the no-config error lists the four other candidates and ends with a `Main checkout not searched: <reason>` line.
 
 ### Config Structure
 
