@@ -428,7 +428,7 @@ projctl update mr https://gitlab.com/group/repo/-/merge_requests/144 ...  # full
 | Flag | Applies to | Description |
 |------|-----------|-------------|
 | `--title` | all | New title |
-| `--description` | all | New description |
+| `--description` | all | New description. GitHub applies it to issues, where "" clears the body, and ignores it on PRs |
 | `--add-label LABEL` | all | Add label (repeatable) |
 | `--remove-label LABEL` | all | Remove label (repeatable) |
 | `--assignee USERNAME` | issue, mr | Assignee username (auto-resolved to numeric ID) |

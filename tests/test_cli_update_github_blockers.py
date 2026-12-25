@@ -1,31 +1,42 @@
-"""CLI-to-gh integration tests for `update issue --add-blocker/--remove-blocker` on GitHub.
+"""CLI-to-gh integration tests for `update issue` blockers and description on GitHub.
 
 The stub sits at `run_gh_command`, the process boundary, and models the server's
-blocked-by state, so each test asserts what GitHub would hold after the command.
+issue and blocked-by state, so each test asserts what GitHub would hold after the command.
 """
 
+import argparse
 import json
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from unittest.mock import patch
 
 import pytest
 
-from projctl.cli import main
+from projctl.cli import _has_github_issue_edit, main
 from projctl.exceptions import PlatformError
+from projctl.utils.guard_rules import denylist_path
+from tests.guard_harness import TERM_CLIENT
 
 REPO = "owner/test-repo"
 OTHER_REPO = "owner/other-repo"
 ISSUE_DB_IDS = {5: 7005, 9: 7009, 12: 7012}
 OTHER_REPO_ISSUE_9_ID = 8009
+OLD_TITLE = "old title"
+OLD_BODY = "old body"
 
 
 class FakeGitHub:
-    """Models the issues and issue-dependencies REST endpoints `gh api` reaches."""
+    """Models `gh issue` edits and the issue endpoints `gh api` reaches."""
 
-    def __init__(self, blocked_by: Optional[Dict[int, List[int]]] = None) -> None:
+    def __init__(
+        self, blocked_by: Optional[Dict[int, List[int]]] = None, refuse_edit: bool = False
+    ) -> None:
         self.blocked_by: Dict[int, List[int]] = blocked_by or {}
+        self.refuse_edit = refuse_edit
+        self.titles: Dict[int, str] = {n: OLD_TITLE for n in ISSUE_DB_IDS}
+        self.bodies: Dict[int, str] = {n: OLD_BODY for n in ISSUE_DB_IDS}
+        self.closed: Set[int] = set()
         self.calls: List[List[str]] = []
 
     @property
@@ -61,8 +72,20 @@ class FakeGitHub:
             "repository_url": f"https://api.github.com/repos/{repo}",
         }
 
+    def _change_issue(self, action: str, number: int, options: List[str]) -> None:
+        if action == "close":
+            self.closed.add(number)
+        elif action == "edit":
+            if self.refuse_edit:
+                raise PlatformError("gh: Validation Failed (HTTP 422)")
+            fields = dict(zip(options[::2], options[1::2]))
+            self.titles[number] = fields.get("--title", self.titles[number])
+            self.bodies[number] = fields.get("--body", self.bodies[number])
+
     def __call__(self, cmd: List[str]) -> str:
         self.calls.append(list(cmd))
+        if cmd[0] == "issue":
+            self._change_issue(cmd[1], int(cmd[2]), cmd[3:])
         if cmd[0] != "api":
             return ""
         method, endpoint, fields = self._parse(cmd)
@@ -358,3 +381,176 @@ class TestBlockerFlagValidation:
         assert fake.calls == []
         assert f"{flag} requires a non-empty" in caplog.text
         assert "✓" not in capsys.readouterr().out + caplog.text
+
+
+class TestDescriptionOnGithub:
+    """`--description` replaces the issue body through `gh issue edit --body`."""
+
+    def test_description_replaces_the_issue_body(self, github_config: Path) -> None:
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "5", "--description", "new body")
+
+        assert rc == 0
+        assert fake.bodies[5] == "new body"
+        assert fake.calls == [["issue", "edit", "5", "--body", "new body"]]
+
+    def test_description_dry_run_previews_the_edit_without_a_gh_call(
+        self, github_config: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "5", "--description", "new body", "--dry-run")
+
+        assert rc == 0
+        assert capsys.readouterr().out == (
+            "[DRY RUN] Would execute: gh issue edit 5 --body new body\n"
+        )
+        assert fake.calls == []
+
+    def test_empty_description_clears_the_body(self, github_config: Path) -> None:
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "5", "--description", "")
+
+        assert rc == 0
+        assert fake.bodies[5] == ""
+
+    def test_empty_description_dry_run_previews_a_bare_body_flag(
+        self, github_config: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "5", "--description", "", "--dry-run")
+
+        assert rc == 0
+        assert capsys.readouterr().out.rstrip() == (
+            "[DRY RUN] Would execute: gh issue edit 5 --body"
+        )
+        assert fake.calls == []
+
+    def test_title_and_description_travel_in_one_edit(self, github_config: Path) -> None:
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "5", "--title", "New", "--description", "new body")
+
+        assert rc == 0
+        assert len(fake.calls) == 1
+        assert (fake.titles[5], fake.bodies[5]) == ("New", "new body")
+
+    def test_description_with_shell_metacharacters_is_stored_verbatim(
+        self, github_config: Path
+    ) -> None:
+        fake = FakeGitHub()
+        body = "- item \"one\"\n\n'two' $(whoami) `id`\n"
+
+        rc = _run(github_config, fake, "5", f"--description={body}")
+
+        assert rc == 0
+        assert fake.bodies[5] == body
+
+    def test_refused_edit_exits_nonzero_without_success_line(
+        self, github_config: Path, capsys: pytest.CaptureFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        fake = FakeGitHub(refuse_edit=True)
+
+        with caplog.at_level(logging.INFO):
+            rc = _run(github_config, fake, "5", "--description", "new body")
+
+        assert rc == 1
+        assert "HTTP 422" in caplog.text
+        assert "✓ Updated issue" not in capsys.readouterr().out + caplog.text
+
+    def test_refused_edit_after_close_leaves_the_issue_closed_with_its_old_body(
+        self, github_config: Path
+    ) -> None:
+        fake = FakeGitHub(refuse_edit=True)
+
+        rc = _run(github_config, fake, "5", "--state", "close", "--description", "new body")
+
+        assert rc == 1
+        assert [c[:3] for c in fake.calls] == [["issue", "close", "5"], ["issue", "edit", "5"]]
+        assert fake.closed == {5}
+        assert fake.bodies[5] == OLD_BODY
+
+    def test_empty_description_alongside_blocker_applies_both_and_reports_the_edit(
+        self, github_config: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        fake = FakeGitHub()
+
+        with caplog.at_level(logging.INFO):
+            rc = _run(github_config, fake, "5", "--description", "", "--add-blocker", "9")
+
+        assert rc == 0
+        assert fake.bodies[5] == ""
+        assert fake.blocker_numbers(5) == [9]
+        assert "✓ Updated issue 5" in caplog.text
+
+    def test_denylisted_description_is_refused_before_any_gh_call(
+        self, github_config: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        denylist = denylist_path()
+        denylist.parent.mkdir(parents=True)
+        denylist.write_text(f"{TERM_CLIENT}\n", encoding="utf-8")
+        denylist.chmod(0o600)
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "5", "--description", f"for {TERM_CLIENT}")
+
+        assert rc == 1
+        assert fake.calls == []
+        assert "Nothing was posted" in caplog.text
+
+    @pytest.mark.parametrize(
+        "blocker_args",
+        [
+            (),
+            ("--add-blocker", "404"),
+            ("--add-blocker", "9"),
+            ("--remove-blocker", "404"),
+            ("--remove-blocker", "9"),
+        ],
+        ids=["no-blocker", "add-missing", "add-valid", "remove-missing", "remove-linked"],
+    )
+    def test_oversized_description_is_refused_before_any_gh_call(
+        self, github_config: Path, caplog: pytest.LogCaptureFixture, blocker_args: Tuple[str, ...]
+    ) -> None:
+        fake = FakeGitHub(blocked_by={5: [ISSUE_DB_IDS[9]]})
+        body = "a" * 131072
+
+        rc = _run(
+            github_config, fake, "5", "--state", "close", "--description", body, *blocker_args
+        )
+
+        assert rc == 1
+        assert fake.calls == []
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert [r.getMessage() for r in errors] == [
+            "Error: --description must be shorter than 131072 bytes"
+        ]
+        assert errors[0].exc_info is None
+
+    def test_pr_title_update_makes_one_title_only_edit(self, github_config: Path) -> None:
+        fake = FakeGitHub()
+
+        rc = _run(github_config, fake, "7", "--title", "New", resource="mr")
+
+        assert rc == 0
+        assert fake.calls == [["pr", "edit", "7", "--title", "New"]]
+
+
+@pytest.mark.parametrize("description, expected", [("", True), (None, False)])
+def test_issue_edit_is_detected_for_any_given_description(
+    description: Optional[str], expected: bool
+) -> None:
+    args = argparse.Namespace(
+        state=None,
+        title=None,
+        description=description,
+        add_label=None,
+        remove_label=None,
+        assignee=None,
+        milestone=None,
+    )
+
+    assert _has_github_issue_edit(args) is expected

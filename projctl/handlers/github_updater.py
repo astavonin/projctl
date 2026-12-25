@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from typing import Callable, List, Optional, Set
 
 from ..config import Config
@@ -10,12 +11,21 @@ from ..utils.validation import validate_labels
 
 logger = logging.getLogger(__name__)
 
+BODY_LIMIT_BYTES = 131072  # shortest single argument Linux's exec refuses with 4 KiB pages
+
+
+def check_body_size(description: Optional[str]) -> None:
+    """Raise ValueError if the description is too long to pass to gh as one argument."""
+    if description is not None and len(os.fsencode(description)) >= BODY_LIMIT_BYTES:
+        raise ValueError(f"--description must be shorter than {BODY_LIMIT_BYTES} bytes")
+
 
 class GithubUpdater:
     """Updates GitHub issues and pull requests using the gh CLI.
 
     Bare-minimum scope: state transitions (close/reopen), title, labels,
-    assignee, milestone.  Reviewer and target-branch are PR-only fields.
+    assignee, milestone.  Description is an issue-only field; reviewer and
+    target-branch are PR-only fields.
     Epic and due-date are not supported on GitHub.
     """
 
@@ -40,6 +50,7 @@ class GithubUpdater:
         *,
         state: Optional[str] = None,
         title: Optional[str] = None,
+        description: Optional[str] = None,
         labels_add: Optional[List[str]] = None,
         labels_remove: Optional[List[str]] = None,
         assignee: Optional[str] = None,
@@ -51,6 +62,7 @@ class GithubUpdater:
             ref: Issue reference — plain number, or with '#' prefix.
             state: 'close' or 'reopen'.
             title: New title.
+            description: New body; "" clears it.
             labels_add: Labels to add.
             labels_remove: Labels to remove.
             assignee: GitHub username to assign.
@@ -58,15 +70,18 @@ class GithubUpdater:
 
         Raises:
             PlatformError: If any gh command fails.
-            ValueError: If ref cannot be parsed.
+            ValueError: If ref cannot be parsed, a label is not allowed, or
+                description is BODY_LIMIT_BYTES or longer.
         """
         number = self._parse_number(ref, prefix="#")
         self._validate_labels_add(labels_add)
+        check_body_size(description)
         self._apply_update(
             "issue",
             number,
             state=state,
             title=title,
+            description=description,
             labels_add=labels_add,
             labels_remove=labels_remove,
             assignee=assignee,
@@ -215,6 +230,7 @@ class GithubUpdater:
         title: Optional[str],
         labels_add: Optional[List[str]],
         labels_remove: Optional[List[str]],
+        description: Optional[str] = None,
         assignee: Optional[str] = None,
         reviewer: Optional[str] = None,
         milestone: Optional[str] = None,
@@ -228,6 +244,7 @@ class GithubUpdater:
             title: New title, or None.
             labels_add: Labels to add.
             labels_remove: Labels to remove.
+            description: New body ("" clears it), or None (issue only).
             assignee: Username to assign, or None.
             reviewer: Username to request review from (PR only), or None.
             milestone: Milestone title to set, or None.
@@ -243,6 +260,9 @@ class GithubUpdater:
 
         if title:
             edit_cmd.extend(["--title", title])
+
+        if description is not None:
+            edit_cmd.extend(["--body", description])
 
         if labels_add or labels_remove:
             current = self._current_labels(resource, number) if not self.dry_run else []

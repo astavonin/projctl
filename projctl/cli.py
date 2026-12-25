@@ -49,7 +49,7 @@ from .handlers.github_creator import GithubIssueCreator
 from .handlers.github_loader import GithubLoader
 from .handlers.github_mr_handler import cmd_create_pr
 from .handlers.github_search import GithubSearchHandler
-from .handlers.github_updater import GithubUpdater
+from .handlers.github_updater import GithubUpdater, check_body_size
 from .handlers.loader import TicketLoader
 from .handlers.mr_handler import cmd_create_mr
 from .handlers.pipeline_handler import PipelineHandler
@@ -699,7 +699,7 @@ def _has_github_issue_edit(args) -> bool:
         [
             args.state,
             args.title,
-            args.description,
+            args.description is not None,
             args.add_label,
             args.remove_label,
             args.assignee,
@@ -729,9 +729,9 @@ def _resolve_github_blockers(
 def _cmd_update_github(args, config) -> int:
     """Handle the 'update' subcommand for GitHub platform.
 
-    Supports issue and pr resource types with state, title, label, assignee,
-    reviewer, and milestone fields.  Epic and milestone resource types are not
-    supported on GitHub.
+    Supports issue and pr resource types with state, title, description (issue
+    only), label, assignee, reviewer, and milestone fields.  Epic and milestone
+    resource types are not supported on GitHub.
 
     Args:
         args: Parsed command-line arguments.
@@ -776,11 +776,13 @@ def _cmd_update_github(args, config) -> int:
 
     try:
         if resource_type == "issue":
+            check_body_size(args.description)
             blocker_writes = _resolve_github_blockers(updater, ref, add_blocker, remove_blocker)
             updater.update_issue(
                 ref,
                 state=args.state,
                 title=args.title,
+                description=args.description,
                 labels_add=args.add_label,
                 labels_remove=args.remove_label,
                 assignee=args.assignee,
